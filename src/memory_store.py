@@ -45,11 +45,16 @@ CREATE TABLE IF NOT EXISTS events (
     id TEXT PRIMARY KEY, session_id TEXT NOT NULL, camera_id TEXT NOT NULL,
     view_id INTEGER, kind TEXT NOT NULL, track_uid TEXT,
     start_t REAL, end_t REAL, start_wall TEXT, end_wall TEXT,
-    peak_score REAL, reason TEXT, box_json TEXT, snapshot_path TEXT
+    peak_score REAL, reason TEXT, box_json TEXT, snapshot_path TEXT, snapshot_box_json TEXT
 );
 CREATE TABLE IF NOT EXISTS occupancy (
     session_id TEXT NOT NULL, camera_id TEXT NOT NULL, view_id INTEGER,
     t REAL, wall TEXT, count INTEGER
+);
+CREATE TABLE IF NOT EXISTS reviews (
+    event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, camera_id TEXT NOT NULL,
+    kind TEXT, model TEXT, concern TEXT, what_is_happening TEXT, why TEXT,
+    suggested_action TEXT, reviewed_wall TEXT, latency_s REAL, error TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tracks_cam_time ON tracks(camera_id, start_wall);
 CREATE INDEX IF NOT EXISTS idx_events_cam_time ON events(camera_id, start_wall);
@@ -72,6 +77,7 @@ class MemoryStore:
         self._conn = sqlite3.connect(str(self.path), timeout=busy_timeout_s)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        self._migrate()
         self._conn.execute(
             "INSERT INTO sessions (id, camera_id, source, started_wall) VALUES (?, ?, ?, ?)",
             (self.session_id, camera_id, source, _iso(datetime.now())))
@@ -97,17 +103,40 @@ class MemoryStore:
         d = event.to_dict()
         self._write(
             "INSERT OR REPLACE INTO events (id, session_id, camera_id, view_id, kind, track_uid,"
-            " start_t, end_t, start_wall, end_wall, peak_score, reason, box_json, snapshot_path)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            " start_t, end_t, start_wall, end_wall, peak_score, reason, box_json, snapshot_path,"
+            " snapshot_box_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (d["id"], self.session_id, self.camera_id, d["view_id"], d["kind"], d["track_uid"],
              d["start_t"], d["end_t"], d["start_wall"], d["end_wall"], d["peak_score"],
              d["reason"], json.dumps(d["box"]) if d["box"] is not None else None,
-             d["snapshot_path"]))
+             d["snapshot_path"],
+             json.dumps(d["snapshot_box"]) if d.get("snapshot_box") is not None else None))
 
     def add_occupancy(self, view_id: int, t: float, wall: datetime | None, count: int) -> None:
         self._write(
             "INSERT INTO occupancy (session_id, camera_id, view_id, t, wall, count) VALUES (?, ?, ?, ?, ?, ?)",
             (self.session_id, self.camera_id, view_id, t, _iso(wall), int(count)))
+
+    def _migrate(self) -> None:
+        """Columns added after a memory file was first created."""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(events)")}
+        if "snapshot_box_json" not in cols:
+            try:
+                self._conn.execute("ALTER TABLE events ADD COLUMN snapshot_box_json TEXT")
+                self._conn.commit()
+            except sqlite3.OperationalError as exc:   # another camera added it first
+                if "duplicate column" not in str(exc):
+                    raise
+
+    def add_review(self, review) -> None:
+        """A vision-language model's second opinion on an event (see
+        src/vlm_review.py); joins `events` on event_id."""
+        self._write(
+            "INSERT OR REPLACE INTO reviews (event_id, session_id, camera_id, kind, model, concern,"
+            " what_is_happening, why, suggested_action, reviewed_wall, latency_s, error)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (review.event_id, self.session_id, self.camera_id, review.kind, review.model,
+             review.concern, review.what_is_happening, review.why, review.suggested_action,
+             review.reviewed_wall, review.latency_s, review.error))
 
     def _write(self, sql: str, params: tuple) -> None:
         try:

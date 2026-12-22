@@ -157,6 +157,7 @@ class AnomalyEvent:
     end_t: float | None = None
     end_wall: datetime | None = None
     snapshot_path: str | None = None
+    snapshot_box: tuple | None = None       # `box` in snapshot pixels (the snapshot may be smaller)
 
     @property
     def active(self) -> bool:
@@ -174,6 +175,7 @@ class AnomalyEvent:
             "peak_score": round(self.peak_score, 3), "reason": self.reason, "short": self.short,
             "box": [int(v) for v in self.box] if self.box is not None else None,
             "snapshot_path": self.snapshot_path,
+            "snapshot_box": [int(v) for v in self.snapshot_box] if self.snapshot_box is not None else None,
         }
 
 
@@ -775,6 +777,10 @@ class SceneAnomalyMonitor:
             scale = 1280.0 / max(img.shape[1], 1)
             if scale < 1.0:
                 img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+            else:
+                scale = 1.0
+            if ev.box is not None:
+                ev.snapshot_box = tuple(int(round(v * scale)) for v in ev.box)
             self.snapshot_dir.mkdir(parents=True, exist_ok=True)
             path = self.snapshot_dir / f"{ev.id}_{ev.kind}.jpg"
             cv2.imwrite(str(path), img, [cv2.IMWRITE_JPEG_QUALITY, 85])

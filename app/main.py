@@ -191,6 +191,25 @@ def _parse_args():
     scene.add_argument("--moving-camera", action="store_true",
                        help="Keep camera-motion compensation on in scene mode (default: off, "
                             "since a security camera is fixed).")
+
+    vlm = parser.add_argument_group("alarm review by a vision-language model (scene mode)")
+    vlm.add_argument("--vlm", choices=["gemini"], default=None,
+                     help="Show each alarm's picture to a vision-language model and record its "
+                          "second opinion (what is happening, concern none/low/medium/high). "
+                          "gemini: needs `pip install google-genai` and GEMINI_API_KEY set. "
+                          "Images leave this machine; on Google's free tier they may be used "
+                          "to improve Google's products and read by human reviewers.")
+    vlm.add_argument("--vlm-model", type=str, default="gemini-3.5-flash-lite",
+                     help="Model to ask (default: gemini-3.5-flash-lite).")
+    vlm.add_argument("--vlm-language", type=str, default="English",
+                     help="Language of the model's answers (e.g. Turkish).")
+    vlm.add_argument("--vlm-image", choices=["context", "full"], default="context",
+                     help="context (default): only a crop around the flagged person; "
+                          "full: the whole frame.")
+    vlm.add_argument("--vlm-interval", type=float, default=6.0, metavar="S",
+                     help="At most one request every S seconds (default 6, i.e. 10/minute).")
+    vlm.add_argument("--vlm-max-per-day", type=int, default=200,
+                     help="Stop asking after this many requests a day (default 200).")
     return parser.parse_args()
 
 
@@ -223,6 +242,62 @@ def _build_scene_monitor(args, camera_id: str, source):
     print(f"[scene] camera '{camera_id}': {len(views.views)} known view(s), "
           f"{known:.0f} learned samples; memory: {store.path}")
     return monitor, store
+
+
+def _write_live(cam_dir: Path, annotated, status: dict) -> None:
+    """Latest annotated frame + status for the dashboard; replaced atomically
+    so a reader never sees half a file. Failures never stop the camera."""
+    import json
+    import os
+    try:
+        cam_dir.mkdir(parents=True, exist_ok=True)
+        img = annotated
+        if img.shape[1] > 960:
+            img = cv2.resize(img, (960, int(img.shape[0] * 960 / img.shape[1])),
+                             interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        if ok:
+            tmp = cam_dir / "live.jpg.tmp"
+            tmp.write_bytes(buf.tobytes())
+            os.replace(tmp, cam_dir / "live.jpg")
+        tmp = cam_dir / "live.json.tmp"
+        tmp.write_text(json.dumps(status), encoding="utf-8")
+        os.replace(tmp, cam_dir / "live.json")
+    except Exception as exc:
+        print(f"[scene] live frame not written: {exc}")
+
+
+def _build_reviewer(args):
+    """The alarm reviewer, or None if not asked for / not usable. A missing
+    SDK or key is reported and the camera runs on without reviews."""
+    if args.vlm is None:
+        return None
+    import os
+    from src.vlm_review import EventReviewer, GeminiBackend
+    try:                    # the key may live in .env (git-ignored), next to the MySQL settings
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+    if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
+        print("[vlm] GEMINI_API_KEY is not set (environment or .env) -- running without "
+              "alarm reviews.")
+        return None
+    try:
+        backend = GeminiBackend(args.vlm_model, language=args.vlm_language)
+    except ImportError:
+        print("[vlm] google-genai is not installed (pip install google-genai) -- "
+              "running without alarm reviews.")
+        return None
+    except Exception as exc:
+        print(f"[vlm] could not start Gemini ({exc}) -- running without alarm reviews.")
+        return None
+    what = "a crop around the flagged person" if args.vlm_image == "context" else "the whole frame"
+    print(f"[vlm] alarms will be reviewed by {args.vlm_model}: {what} is sent for each alarm, "
+          f"at most one every {args.vlm_interval:g}s and {args.vlm_max_per_day} a day. "
+          f"On the free tier Google may use these images to improve its products.")
+    return EventReviewer(backend, args.vlm_model, min_interval_s=args.vlm_interval,
+                         max_per_day=args.vlm_max_per_day)
 
 
 def _load_references(pipeline, reference_groups) -> int | None:
@@ -313,7 +388,7 @@ def main():
     # (RTSP/HTTP) is effectively real time, so wall-clock time is right there.
     is_local_file = using_video_file and Path(args.video).exists()
 
-    monitor = scene_store = None
+    monitor = scene_store = reviewer = None
     show_normal_map = False
     file_start_wall = None
     if scene_mode:
@@ -327,6 +402,9 @@ def main():
                 file_start_wall = file_start_wall.replace(tzinfo=camera_tz)
         monitor, scene_store = _build_scene_monitor(
             args, args.camera_id or _camera_id_for(source), source)
+        reviewer = _build_reviewer(args)
+    elif args.vlm is not None:
+        print("[vlm] --vlm only works in scene mode (--scene DIR); ignored.")
     last_autosave = time.monotonic()
 
     # For video files, pace playback to the SOURCE video's own frame rate.
@@ -361,6 +439,7 @@ def main():
     skip_counter = 0
     frame_idx = 0
     seen_reconnects = 0
+    last_live_write = 0.0
     processing_fps = None
     started = time.monotonic()
 
@@ -442,6 +521,16 @@ def main():
                         when = ev.start_wall.strftime("%H:%M:%S") if ev.start_wall else f"t={scene_t:.1f}s"
                         who = f" target #{ev.target_id}" if ev.target_id is not None else ""
                         print(f"[EVENT {when}] {ev.kind}{who}: {ev.reason}")
+                        if reviewer is not None:
+                            if not reviewer.submit_event(
+                                    ev, frame, crop_mode=args.vlm_image,
+                                    camera_id=monitor.camera_id,
+                                    people_in_view=pipeline.last_detection_count):
+                                print(f"[vlm] review queue full; {ev.id} not reviewed")
+                    if reviewer is not None:
+                        for review in reviewer.poll():
+                            print(review.line())
+                            scene_store.add_review(review)
                     if time.monotonic() - last_autosave > 300:
                         monitor.views.save()
                         last_autosave = time.monotonic()
@@ -479,6 +568,21 @@ def main():
                 "tiling": pipeline.tiled_detection,
                 "distance": ENABLE_DISTANCE_ESTIMATION,
             })
+
+            if monitor is not None and time.monotonic() - last_live_write >= 2.0:
+                # For the dashboard (app/dashboard.py): what the camera sees now.
+                last_live_write = time.monotonic()
+                _write_live(Path(args.scene) / monitor.camera_id, annotated, {
+                    "camera_id": monitor.camera_id,
+                    "updated": datetime.now(camera_tz).isoformat(timespec="seconds"),
+                    "people": pipeline.last_detection_count,
+                    "fps": round(processing_fps, 1) if processing_fps else None,
+                    "state": "watching" if monitor.ready else "learning",
+                    "learning_progress": round(monitor.learning_progress, 3),
+                    "view_id": monitor.view_id,
+                    "paused_reason": monitor.paused_reason,
+                    "reviews": reviewer is not None,
+                })
 
             if recorder is not None and not paused:
                 recorder.write(annotated)
@@ -597,6 +701,10 @@ def main():
             print(f"Track log saved: {exporter.csv_path} ({exporter.rows_written} rows, "
                   f"{summary['total_targets']} targets); summary: {exporter.summary_path}")
         if monitor is not None:
+            if reviewer is not None:
+                for review in reviewer.close():
+                    print(review.line())
+                    scene_store.add_review(review)
             monitor.close()
             scene_store.close()
             model = monitor.model

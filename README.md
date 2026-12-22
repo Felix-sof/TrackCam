@@ -85,6 +85,56 @@ aerial VisDrone model found none of ~16 people on a street-level camera. Use the
 camera's `--timezone` so time-of-day patterns follow local life, and only use
 streams whose terms allow automated access.
 
+### Dashboard
+
+```bash
+python app/dashboard.py --scene scenes        # open http://127.0.0.1:8765
+```
+
+A local web page next to the running cameras: what each camera sees right now
+(people in view, fps, learning/watching), tonight's alarms with a summary by
+verdict and a 3-hour rhythm strip, and a feed of alarm cards -- each zoomed on
+the flagged person, with the model's verdict and the statistical reason (shown
+in Turkish or English). Click a card for the full picture; arrow keys move
+between alarms; new alarms slide in with a notification. It only reads
+`memory.sqlite` and the snapshots, listens on 127.0.0.1 only, and loads nothing
+from the internet.
+
+### Second opinion: alarm review by a vision-language model
+
+The statistics can say *unusual here*, not *what is going on*. With `--vlm gemini`
+each alarm's picture is shown to a vision-language model, which answers what the
+flagged person is doing, a concern level (`none` / `low` / `medium` / `high`), the
+visible evidence and a suggested action:
+
+```
+[EVENT 14:05:12] loitering target #812: stationary for 2m10s; 99.6% of people who stop here leave within 1m20s
+[REVIEW ...-e14] concern=none: Two people wait at the kerb looking at the traffic | relaxed, no interaction with others | -> Nothing.
+```
+
+```bash
+pip install google-genai
+# put GEMINI_API_KEY=... in .env (git-ignored) or the environment; key from Google AI Studio
+python app/main.py --video "https://www.youtube.com/watch?v=..." --scene scenes --camera-id square \
+    --timezone Europe/London --headless --vlm gemini --vlm-language Turkish
+```
+
+- It never slows the camera: reviews run on a worker thread behind a small queue,
+  at most one request every `--vlm-interval` seconds (default 6) and
+  `--vlm-max-per-day` a day (default 200), backing off when the quota is used up.
+  A missing key or package, a network error or a bad answer is logged and the
+  camera carries on.
+- By default only a crop around the flagged person is sent (`--vlm-image context`),
+  not the whole frame. The model is told to describe behaviour, never identity or
+  personal traits.
+- Answers are stored in the `reviews` table of `memory.sqlite` (joins `events` on
+  `event_id`).
+- **Privacy**: images leave the machine. On Google's free (unpaid) tier, submitted
+  content may be used to improve Google's products and read by human reviewers;
+  use a paid tier, or don't enable this, for footage of people who haven't agreed
+  to that. The default model is `gemini-3.5-flash-lite` (`--vlm-model` to change);
+  check your project's limits in AI Studio.
+
 ### Field test 2: six hours on the same camera
 
 A 6-hour run (day into night, with two internet outages of 40 min and 3.5 h)

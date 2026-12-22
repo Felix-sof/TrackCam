@@ -15,3 +15,6 @@ python-dotenv>=1.0.0            # .env dosyasindan sifre/host okuma
 
 # Scene mode: open YouTube live / public webcam pages as sources (optional)
 yt-dlp>=2024.8.6
+
+# Alarm review by a vision-language model: --vlm gemini (optional)
+google-genai>=3.12.0
