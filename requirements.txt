@@ -1,0 +1,17 @@
+ultralytics>=8.2.0      # YOLO person detection + pose estimation
+opencv-python>=4.9.0    # image processing, optical flow, motion compensation
+torch>=2.2.0            # embedding model backend
+torchvision>=0.17.0     # pretrained ResNet fallback for Re-ID embedding
+numpy>=1.26.0
+scipy>=1.12.0           # cosine distance
+Pillow>=10.0.0
+torchreid>=0.2.5        # real person Re-ID backbone (OSNet); auto-downloads weights on first use
+tensorboard>=2.15.0     # required by torchreid internally, not auto-installed by it
+deepface>=0.0.93        # facial expression (emotion) analysis; pulls in tensorflow
+tf-keras>=2.15.0         # newer tensorflow versions split Keras out; deepface needs this bridge
+
+mysql-connector-python>=8.3.0   # MySQL baglantisi
+python-dotenv>=1.0.0            # .env dosyasindan sifre/host okuma
+
+# Scene mode: open YouTube live / public webcam pages as sources (optional)
+yt-dlp>=2024.8.6
