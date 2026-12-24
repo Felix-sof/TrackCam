@@ -40,6 +40,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+from src.control import clean_control, default_control, hours_active, point_in_polygon
 from src.scene_model import (
     MOVING_SPEED_HS,
     SceneModel,
@@ -56,7 +57,8 @@ LOITER = "loitering"
 CROWD = "crowd"
 ODD_HOUR = "odd_hour"
 RUSH = "group_rush"
-TRACK_KINDS = (RARE_ZONE, WRONG_WAY, SPEED, LOITER)
+ZONE = "zone_intrusion"        # someone inside a user-drawn restricted zone
+TRACK_KINDS = (RARE_ZONE, WRONG_WAY, SPEED, LOITER, ZONE)
 SCENE_KINDS = (CROWD, ODD_HOUR, RUSH)
 
 
@@ -79,7 +81,7 @@ class AnomalyConfig:
     cooldown_s: float = 30.0
     min_duration_s: dict = field(default_factory=lambda: {
         RARE_ZONE: 2.0, WRONG_WAY: 1.5, SPEED: 1.0, LOITER: 0.0,
-        CROWD: 4.0, ODD_HOUR: 4.0, RUSH: 0.5,
+        CROWD: 4.0, ODD_HOUR: 4.0, RUSH: 0.5, ZONE: 0.0,
     })
     p_lo: float = 1e-2                  # tail probability where a score starts rising
     p_hi: float = 1e-3                  # ... and where it saturates at 1
@@ -237,6 +239,8 @@ class _Track(_Alarmable):
         self.speed_z_t = -math.inf
         self.implausible = False
         self.last_loiter_t = -math.inf
+        self.zone_id = None                    # restricted zone they are in, and since when
+        self.zone_since = 0.0
 
 
 class SceneAnomalyMonitor:
@@ -263,6 +267,42 @@ class SceneAnomalyMonitor:
         self._frame_shape = None
         self._loiter_spots: deque = deque()     # (t, fx, fy, h) of recent loitering alarms
         self.paused_reason: str | None = None
+        # User control (src/control.py): what may alarm, and where.
+        self.control = default_control()
+        self._ignore_zones: list = []
+        self._restricted_zones: list = []
+
+    # ------------------------------------------------------------------
+    def apply_control(self, control: dict) -> None:
+        """Apply the user's settings (validated by src.control.clean_control).
+        Scoring and learning go on unchanged -- the settings only decide
+        which alarms may be raised, so turning a kind back on is instant and
+        nothing unusual is ever learned as normal because it was muted."""
+        c = clean_control(control)
+        self.control = c
+        self.cfg.loiter_min_s = c["loiter_min_s"]
+        self._ignore_zones = [z for z in c["zones"] if z["type"] == "ignore"]
+        self._restricted_zones = [z for z in c["zones"] if z["type"] == "restricted"]
+        if not self._restricted_zones:
+            for tr in self.tracks.values():
+                tr.zone_id = None
+
+    @property
+    def alarms_paused(self) -> bool:
+        return self.control["paused"]
+
+    def _kind_allowed(self, kind: str) -> bool:
+        return not self.control["paused"] and self.control["kinds"].get(kind, True)
+
+    def _ignored_at(self, kind: str, u: float, v: float) -> bool:
+        return any((not z["kinds"] or kind in z["kinds"]) and point_in_polygon(u, v, z["points"])
+                   for z in self._ignore_zones)
+
+    def _restricted_zone_at(self, u: float, v: float, wall) -> dict | None:
+        for z in self._restricted_zones:
+            if hours_active(z["hours"], wall) and point_in_polygon(u, v, z["points"]):
+                return z
+        return None
 
     # ------------------------------------------------------------------
     @property
@@ -481,16 +521,39 @@ class SceneAnomalyMonitor:
                             f"stationary for {_fmt_s(dwell)}; {100 - p * 100:.1f}% of people "
                             f"who stop here leave {usual}{group}", f"LOITER {_fmt_s(dwell)}")
 
-        suspicious = (max(raw.values(), default=0.0) >= 0.3 or bool(tr.events)
-                      or implausible)
+        # Statistical "unusual" only: a user's restricted zone says nothing
+        # about what is normal here, so it doesn't stop learning.
+        suspicious = (max((s for k, s in raw.items() if k != ZONE), default=0.0) >= 0.3
+                      or any(k != ZONE for k in tr.events) or implausible)
         tr.pending.append((t, u, v, hn, speed, direction, suspicious))
+
+        # -- user-drawn restricted zones (rules, judged even while learning)
+        zone = self._restricted_zone_at(u, v, wall) if not implausible else None
+        if zone is None:
+            tr.zone_id = None
+        else:
+            if tr.zone_id != zone["id"]:
+                tr.zone_id, tr.zone_since = zone["id"], t
+            inside = t - tr.zone_since
+            if inside >= zone["min_s"]:
+                raw[ZONE] = 1.0
+                when = f", active {zone['hours']}" if zone["hours"] else ""
+                tr.reasons[ZONE] = (f"inside the restricted zone '{zone['name'] or zone['id']}' "
+                                    f"for {_fmt_s(inside)}{when}",
+                                    f"ZONE {zone['name'] or zone['id']}"[:24])
 
         started = []
         for kind in TRACK_KINDS:
             if kind == LOITER and tr.fixture and kind in tr.events:
                 self._end_event(tr, kind, t, tr.last_wall)
                 continue
-            may_start = not (kind == LOITER and self._loiter_already_reported(tr, t))
+            if kind == LOITER and tr.anchor is not None:
+                pu, pv = tr.anchor[4], tr.anchor[5]
+            else:
+                pu, pv = u, v
+            may_start = (self._kind_allowed(kind)
+                         and not (kind != ZONE and self._ignored_at(kind, pu, pv))
+                         and not (kind == LOITER and self._loiter_already_reported(tr, t)))
             ev = self._step_alarm(tr, kind, raw.get(kind, 0.0), dt_sample, t, wall,
                                   target=tr, frame=frame, may_start=may_start)
             if ev is not None:
@@ -674,7 +737,8 @@ class SceneAnomalyMonitor:
                 model.add_count(n, bucket, interval)
             for kind in (CROWD, ODD_HOUR):
                 ev = self._step_alarm(self.scene, kind, raw.get(kind, 0.0), cfg.count_interval_s,
-                                      t, wall, target=None, frame=frame)
+                                      t, wall, target=None, frame=frame,
+                                      may_start=self._kind_allowed(kind))
                 if ev is not None:
                     started.append(ev)
 
@@ -692,7 +756,7 @@ class SceneAnomalyMonitor:
                 f"{len(fast)} of {len(moving)} moving people suddenly much faster than usual "
                 f"(running / scattering)", f"RUSH {len(fast)}")
         ev = self._step_alarm(self.scene, RUSH, 1.0 if rush else 0.0, dt, t, wall,
-                              target=None, frame=frame)
+                              target=None, frame=frame, may_start=self._kind_allowed(RUSH))
         if ev is not None:
             started.append(ev)
         return started

@@ -96,9 +96,29 @@ A local web page next to the running cameras: what each camera sees right now
 verdict and a 3-hour rhythm strip, and a feed of alarm cards -- each zoomed on
 the flagged person, with the model's verdict and the statistical reason (shown
 in Turkish or English). Click a card for the full picture; arrow keys move
-between alarms; new alarms slide in with a notification. It only reads
-`memory.sqlite` and the snapshots, listens on 127.0.0.1 only, and loads nothing
-from the internet.
+between alarms; new alarms slide in with a notification. A chart shows how many
+people were in view over the last 24 hours.
+
+It is also where you **run** the cameras -- every change reaches a running camera
+within ~2 seconds, without a restart:
+
+| Control | What it does |
+|---|---|
+| **Zones** (draw on the live picture) | *Ignore*: no alarms from inside (a bus stop, a café terrace), for all or chosen kinds. *Restricted*: alarm as soon as someone stands inside for N seconds, optionally only at set hours (`22:00-06:00`) -- a rule, judged even while the camera is still learning. |
+| **Alarm switches** | Pause all alarms, or turn single kinds off. The camera keeps watching and learning either way, so switching back on is instant. |
+| **Loitering threshold** | How long someone must stay before a loitering alarm (20 s - 10 min). |
+| **Gemini** | On/off per camera, plus a note about the place ("closed shop; nobody should be at the door after 23:00") that is sent with every alarm. |
+| **Your call on an alarm** | *Important* / *harmless* / *false alarm* (keys 1-3), kept in `scenes/labels.sqlite` -- the ground truth for measuring how good the alarms are. |
+| **"Treat this spot as normal"** | Turns one alarm into an ignore zone for that kind round the person's feet. |
+| **Cameras** | Add one from a stream URL (YouTube, HLS, RTSP) and start it; stop it gracefully (it saves what it learned). |
+| **Alerts** | Sound + browser notification for urgent alarms (Gemini says medium/high, or a restricted zone). |
+
+Settings live in `scenes/<camera>/control.json` (`src/control.py` validates every
+field, so a bad file falls back to defaults instead of breaking a camera). The
+cameras' own `memory.sqlite` is only ever read. The page listens on 127.0.0.1
+only, loads nothing from the internet, and accepts changes only from itself (a
+custom header plus Host/Origin checks), so another website open in the same
+browser can't drive it.
 
 ### Second opinion: alarm review by a vision-language model
 

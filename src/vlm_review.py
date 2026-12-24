@@ -67,6 +67,9 @@ You help a security guard triage alarms from a fixed public camera.
 An automatic system learned what is normal for this camera and raised an alarm
 because something was statistically unusual HERE (for example someone standing
 still where people normally walk past, or moving much faster than usual).
+One exception: "zone_intrusion" alarms are not statistical -- the operator drew
+a restricted area and someone is inside it; judge whether that looks
+legitimate (staff, a delivery) or not.
 Unusual is not the same as dangerous: most alarms are harmless, such as people
 queueing, waiting for friends, taking photos, a jogger, or a delivery.
 
@@ -81,7 +84,12 @@ red box. Judge only what is visible:
 - If the image is too small or unclear to tell, say so and use "low".
 - A single still image cannot show what happened before or after; do not
   invent it.
-Answer in {language}, as JSON matching the schema."""
+Write every text field (what_is_happening, why, suggested_action) in
+{language} only, with that language's proper spelling and characters, even
+when the situation is ordinary -- never switch to another language. Keep
+each field to one or two short sentences. The "concern" field stays one of
+the English codes none / low / medium / high. Answer as JSON matching the
+schema."""
 
 
 @dataclass
@@ -93,6 +101,7 @@ class ReviewRequest:
     when: str | None = None
     camera_id: str | None = None
     people_in_view: int | None = None
+    site_context: str | None = None      # what the operator says about this camera
     queued_at: float = field(default_factory=time.monotonic)
     attempts: int = 0
 
@@ -155,7 +164,10 @@ def crop_for_review(frame: np.ndarray, box, mode: str = "context", max_side: int
 
 
 def build_prompt(req: ReviewRequest) -> str:
-    parts = [f"Alarm type: {req.kind}.", f"Why the statistics flagged it: {req.reason}."]
+    parts = []
+    if req.site_context:
+        parts.append(f"About this camera, from its operator: {req.site_context.strip()}")
+    parts += [f"Alarm type: {req.kind}.", f"Why it was flagged: {req.reason}."]
     if req.when:
         parts.append(f"Local time at the camera: {req.when}.")
     if req.people_in_view is not None:
@@ -256,7 +268,7 @@ class EventReviewer:
             return False
 
     def submit_event(self, ev, frame, crop_mode: str = "context", camera_id: str | None = None,
-                     people_in_view: int | None = None) -> bool:
+                     people_in_view: int | None = None, site_context: str | None = None) -> bool:
         if frame is None:
             return False
         try:
@@ -267,7 +279,8 @@ class EventReviewer:
         when = ev.start_wall.strftime("%Y-%m-%d %H:%M") if ev.start_wall else None
         return self.submit(ReviewRequest(event_id=ev.id, kind=ev.kind, reason=ev.reason, jpeg=jpeg,
                                          when=when, camera_id=camera_id,
-                                         people_in_view=people_in_view))
+                                         people_in_view=people_in_view,
+                                         site_context=site_context or None))
 
     def poll(self) -> list[Review]:
         out = []

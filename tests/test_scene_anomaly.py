@@ -10,6 +10,7 @@ never fire anything.
 """
 
 import copy
+from datetime import datetime
 import math
 import random
 
@@ -18,7 +19,7 @@ import numpy as np
 import pytest
 
 from src.anomaly import (
-    CROWD, LOITER, RARE_ZONE, RUSH, SPEED, WRONG_WAY,
+    CROWD, LOITER, RARE_ZONE, RUSH, SPEED, WRONG_WAY, ZONE,
     AnomalyConfig, SceneAnomalyMonitor, score_from_p,
 )
 from src.memory_store import MemoryStore
@@ -546,3 +547,65 @@ def test_memory_store_survives_a_locked_database(tmp_path):
     other.close()
     store.add_occupancy(0, 2.0, None, 4)
     store.close()
+
+
+# ----------------------------------------------------------------------
+# User control (src/control.py): zones, switches, pause.
+
+DOOR = [[0.45, 0.50], [0.55, 0.50], [0.55, 0.62], [0.45, 0.62]]      # around (640, 410)
+
+
+def test_restricted_zone_alarms_even_while_learning():
+    monitor = SceneAnomalyMonitor(config=_config())
+    monitor.apply_control({"zones": [{"id": "door", "name": "Back door", "type": "restricted",
+                                      "points": DOOR, "min_s": 2}]})
+    street = Street(monitor, seed=3)
+    intruder = street.add(Person(0, 640, 410, 0.0))
+    street.run(6, crowd=0)
+    assert not monitor.ready
+    evs = [e for e in street.started if e.kind == ZONE]
+    assert len(evs) == 1 and evs[0].target_id == intruder.id
+    assert "Back door" in evs[0].reason
+
+
+def test_restricted_zone_respects_its_hours():
+    monitor = SceneAnomalyMonitor(config=_config())
+    monitor.apply_control({"zones": [{"type": "restricted", "points": DOOR,
+                                      "hours": "22:00-06:00", "min_s": 1}]})
+    noon = datetime(2026, 12, 22, 12, 0)
+    for i in range(40):
+        monitor.update(None, [{"id": 1, "box": (620, 310, 660, 410)}], i * DT,
+                       wall=noon, frame_shape=SHAPE, detection_count=1)
+    assert not any(e.kind == ZONE for e in monitor.recent_events)
+    night = datetime(2026, 12, 22, 23, 0)
+    for i in range(40, 80):
+        monitor.update(None, [{"id": 1, "box": (620, 310, 660, 410)}], i * DT,
+                       wall=night, frame_shape=SHAPE, detection_count=1)
+    assert any(e.kind == ZONE for e in monitor.recent_events)
+
+
+def test_ignore_zone_silences_loitering_there(street):
+    street.m.apply_control({"zones": [{"type": "ignore", "points": DOOR, "kinds": [LOITER]}]})
+    stander = street.add(Person(0, 640, 410, 0.0))
+    elsewhere = street.add(Person(0, 300, 410, 0.0))
+    street.run(75)
+    assert LOITER not in street.kinds_for(stander)
+    assert LOITER in street.kinds_for(elsewhere)
+
+
+def test_switched_off_kind_and_pause(street):
+    street.m.apply_control({"kinds": {LOITER: False}})
+    stander = street.add(Person(0, 640, 410, 0.0))
+    street.run(75)
+    assert LOITER not in street.kinds_for(stander)
+    street.m.apply_control({"paused": True})
+    runner = street.add(Person(0, -20, 410, 4.5 * PERSON_H))
+    street.run(4)
+    assert street.kinds_for(runner) == set()
+
+
+def test_loiter_threshold_from_control(street):
+    street.m.apply_control({"loiter_min_s": 200})
+    stander = street.add(Person(0, 640, 410, 0.0))
+    street.run(120)
+    assert LOITER not in street.kinds_for(stander)

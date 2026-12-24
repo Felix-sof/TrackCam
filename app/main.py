@@ -55,6 +55,7 @@ then flag and explain what isn't (see src/anomaly.py):
 import argparse
 import hashlib
 import re
+import os
 import sys
 import time
 from datetime import datetime, timedelta
@@ -267,6 +268,38 @@ def _write_live(cam_dir: Path, annotated, status: dict) -> None:
         print(f"[scene] live frame not written: {exc}")
 
 
+def _mark_live_stopped(cam_dir: Path) -> None:
+    """Tell the dashboard this camera has stopped (its last picture stays)."""
+    import json
+    try:
+        path = cam_dir / "live.json"
+        status = json.loads(path.read_text(encoding="utf-8"))
+        status.update(state="stopped", stopped=datetime.now().astimezone().isoformat(timespec="seconds"))
+        tmp = cam_dir / "live.json.tmp"
+        tmp.write_text(json.dumps(status), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _key_from_windows_user_env() -> None:
+    """`setx GEMINI_API_KEY ...` only reaches programs started afterwards from
+    a fresh shell; a camera launched by an older process (the dashboard, an
+    editor) would miss it. Read it from the user's environment in the
+    registry instead -- into this process only, never printed."""
+    import os
+    if os.name != "nt" or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY"):
+        return
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            value, _ = winreg.QueryValueEx(key, "GEMINI_API_KEY")
+        if isinstance(value, str) and value.strip():
+            os.environ["GEMINI_API_KEY"] = value.strip()
+    except OSError:
+        pass
+
+
 def _build_reviewer(args):
     """The alarm reviewer, or None if not asked for / not usable. A missing
     SDK or key is reported and the camera runs on without reviews."""
@@ -279,6 +312,7 @@ def _build_reviewer(args):
         load_dotenv()
     except ImportError:
         pass
+    _key_from_windows_user_env()
     if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")):
         print("[vlm] GEMINI_API_KEY is not set (environment or .env) -- running without "
               "alarm reviews.")
@@ -388,7 +422,8 @@ def main():
     # (RTSP/HTTP) is effectively real time, so wall-clock time is right there.
     is_local_file = using_video_file and Path(args.video).exists()
 
-    monitor = scene_store = reviewer = None
+    monitor = scene_store = reviewer = control_watcher = None
+    handled_command = None
     show_normal_map = False
     file_start_wall = None
     if scene_mode:
@@ -403,6 +438,16 @@ def main():
         monitor, scene_store = _build_scene_monitor(
             args, args.camera_id or _camera_id_for(source), source)
         reviewer = _build_reviewer(args)
+        # The dashboard's controls (zones, switches, Gemini, stop): see src/control.py.
+        from src.control import ControlWatcher, control_path
+        control_watcher = ControlWatcher(control_path(args.scene, monitor.camera_id))
+        first = control_watcher.poll()
+        if first is not None:
+            monitor.apply_control(first)
+            # A stop left over from the last run must not stop this one.
+            handled_command = (first["command"] or {}).get("id")
+            print(f"[control] settings v{first['version']}: {len(first['zones'])} zone(s), "
+                  f"alarms {'paused' if first['paused'] else 'on'}.")
     elif args.vlm is not None:
         print("[vlm] --vlm only works in scene mode (--scene DIR); ignored.")
     last_autosave = time.monotonic()
@@ -445,6 +490,19 @@ def main():
 
     try:
         while True:
+            if control_watcher is not None:
+                control = control_watcher.poll()
+                if control is not None:
+                    monitor.apply_control(control)
+                    print(f"[control] settings v{control['version']} applied: "
+                          f"{len(control['zones'])} zone(s), "
+                          f"alarms {'paused' if control['paused'] else 'on'}, "
+                          f"Gemini {'on' if control['vlm']['enabled'] else 'off'}.")
+                    cmd = control["command"]
+                    if cmd and cmd["name"] == "stop" and cmd["id"] != handled_command:
+                        handled_command = cmd["id"]
+                        print("[control] stop requested from the dashboard.")
+                        break
             if not paused:
                 if args.max_frames is not None and frame_idx >= args.max_frames:
                     print(f"Reached --max-frames={args.max_frames}.")
@@ -521,11 +579,13 @@ def main():
                         when = ev.start_wall.strftime("%H:%M:%S") if ev.start_wall else f"t={scene_t:.1f}s"
                         who = f" target #{ev.target_id}" if ev.target_id is not None else ""
                         print(f"[EVENT {when}] {ev.kind}{who}: {ev.reason}")
-                        if reviewer is not None:
+                        vlm_ctl = monitor.control["vlm"]
+                        if reviewer is not None and vlm_ctl["enabled"]:
                             if not reviewer.submit_event(
                                     ev, frame, crop_mode=args.vlm_image,
                                     camera_id=monitor.camera_id,
-                                    people_in_view=pipeline.last_detection_count):
+                                    people_in_view=pipeline.last_detection_count,
+                                    site_context=vlm_ctl["context"]):
                                 print(f"[vlm] review queue full; {ev.id} not reviewed")
                     if reviewer is not None:
                         for review in reviewer.poll():
@@ -581,7 +641,12 @@ def main():
                     "learning_progress": round(monitor.learning_progress, 3),
                     "view_id": monitor.view_id,
                     "paused_reason": monitor.paused_reason,
-                    "reviews": reviewer is not None,
+                    "reviews": reviewer is not None and monitor.control["vlm"]["enabled"],
+                    "gemini_available": reviewer is not None,
+                    "alarms_paused": monitor.alarms_paused,
+                    "control_version": monitor.control["version"],
+                    "source": str(source),
+                    "pid": os.getpid(),
                 })
 
             if recorder is not None and not paused:
@@ -707,6 +772,7 @@ def main():
                     scene_store.add_review(review)
             monitor.close()
             scene_store.close()
+            _mark_live_stopped(Path(args.scene) / monitor.camera_id)
             model = monitor.model
             print(f"[scene] saved {len(monitor.views.views)} view model(s); active view "
                   f"{monitor.view_id}: {model.total_samples if model else 0:.0f} samples, "

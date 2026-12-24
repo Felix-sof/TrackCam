@@ -107,3 +107,124 @@ def test_http_smoke(scene):
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ----------------------------------------------------------------------
+# Control: settings, labels, "normal here", starting and stopping cameras.
+
+def _post(base, path, body, headers=None):
+    req = urllib.request.Request(base + path, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json",
+                                          **({"X-TrackCam": "1"} if headers is None else headers)})
+    return json.loads(urllib.request.urlopen(req).read())
+
+
+def test_labels_live_outside_the_camera_database(scene):
+    scene.set_label("s-e3", "important")
+    scene.set_label("s-e1", "harmless")
+    scene.set_label("s-e1", "false")                 # changed their mind
+    data = scene.events(camera="dublin")
+    assert {e["id"]: e["label"] for e in data["events"]} == {
+        "s-e3": "important", "s-e2": None, "s-e1": "false"}
+    assert data["labels"] == {"important": 1, "false": 1}
+    scene.set_label("s-e3", None)
+    assert scene.events()["labels"] == {"false": 1}
+    with pytest.raises(ValueError):
+        scene.set_label("s-e2", "boring")
+    with pytest.raises(LookupError):
+        scene.set_label("nope", "important")
+    assert (scene.root / "labels.sqlite").exists()
+
+
+def test_settings_roundtrip_and_validation(scene):
+    c = scene.set_control("dublin", {"paused": True, "kinds": {"crowd": False},
+                                     "command": {"name": "stop", "id": "x"}})
+    assert c["paused"] and not c["kinds"]["crowd"] and c["command"] is None
+    assert scene.control("dublin")["version"] == c["version"]
+    with pytest.raises(ValueError):
+        scene.control("../etc")
+    with pytest.raises(ValueError):
+        scene.set_control("Bad Name", {})
+
+
+def test_normal_spot_makes_an_ignore_zone_round_the_feet(tmp_path):
+    import cv2
+    import numpy as np
+    from src.control import point_in_polygon
+    root = tmp_path / "scenes"
+    (root / "cam" / "events").mkdir(parents=True)
+    cv2.imwrite(str(root / "cam" / "events" / "s-e7.jpg"), np.zeros((720, 1280, 3), np.uint8))
+    store = MemoryStore(root / "memory.sqlite", camera_id="cam", commit_every_s=0.0)
+    ev = _event(7, "cam", snapshot=str(root / "cam" / "events" / "s-e7.jpg"))
+    d = ev.to_dict()
+    d["box"] = [600, 300, 680, 500]                  # feet at (640, 500) of 1280x720
+    store.upsert_event(SimpleNamespace(to_dict=lambda: d))
+    store.close()
+    dash = Dashboard(root)
+    c = dash.normal_spot("s-e7")
+    (zone,) = c["zones"]
+    assert zone["type"] == "ignore" and zone["kinds"] == ["loitering"] and zone["auto"]
+    assert point_in_polygon(0.5, 500 / 720, zone["points"])
+    assert not point_in_polygon(0.2, 0.5, zone["points"])
+
+
+def test_start_and_stop_camera(scene):
+    launched = []
+    scene._launch = lambda argv, log: launched.append(argv) or SimpleNamespace(poll=lambda: None)
+    with pytest.raises(ValueError):
+        scene.start_camera("lobby", url="file:///C:/secret")
+    with pytest.raises(ValueError):
+        scene.start_camera("lobby", url="https://example.com/s", timezone="Mars/Base")
+    scene.start_camera("lobby", url="https://example.com/live.m3u8", timezone="Europe/Istanbul")
+    argv = launched[0]
+    assert argv[argv.index("--camera-id") + 1] == "lobby"
+    assert argv[argv.index("--video") + 1] == "https://example.com/live.m3u8"
+    assert "--vlm" in argv and argv[argv.index("--timezone") + 1] == "Europe/Istanbul"
+    with pytest.raises(RuntimeError):                # already running
+        scene.start_camera("lobby")
+    scene.stop_camera("lobby")
+    assert scene.control("lobby")["command"]["name"] == "stop"
+    # restarting later reuses the saved address and clears the old stop
+    scene._children.clear()
+    scene.start_camera("lobby", gemini=False)
+    assert scene.control("lobby")["command"] is None
+    assert "--vlm" not in launched[1] and "https://example.com/live.m3u8" in launched[1]
+
+
+def test_occupancy_buckets(scene):
+    store = MemoryStore(scene.db_path, camera_id="dublin", commit_every_s=0.0)
+    for i, n in enumerate([4, 6, 10, 2]):
+        store.add_occupancy(0, float(i), datetime(2026, 12, 22, 20, i * 5, tzinfo=timezone.utc), n)
+    store.close()
+    data = scene.occupancy("dublin")
+    assert [(b["mean"], b["max"]) for b in data["buckets"]] == [(5.0, 6), (6.0, 10)]
+
+
+def test_changes_need_this_page(scene):
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(scene))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        assert _post(base, "/api/control/dublin", {"paused": True})["paused"] is True
+        assert _post(base, "/api/label/s-e2", {"label": "harmless"})["label"] == "harmless"
+        for headers in ({},                                                  # no custom header
+                        {"X-TrackCam": "1", "Origin": "https://evil.example"},
+                        {"X-TrackCam": "1", "Host": "evil.example"}):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                _post(base, "/api/control/dublin", {"paused": False}, headers=headers)
+            assert err.value.code == 403
+        assert scene.control("dublin")["paused"] is True
+        with pytest.raises(urllib.error.HTTPError) as err:
+            _post(base, "/api/label/missing", {"label": "harmless"})
+        assert err.value.code == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_a_stopped_camera_is_not_running(scene):
+    live = scene.root / "dublin" / "live.json"
+    live.write_text(json.dumps({"camera_id": "dublin", "state": "watching"}), encoding="utf-8")
+    assert scene.is_running("dublin")                 # fresh status file
+    live.write_text(json.dumps({"camera_id": "dublin", "state": "stopped"}), encoding="utf-8")
+    assert not scene.is_running("dublin")             # it said goodbye

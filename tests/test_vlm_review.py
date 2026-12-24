@@ -215,3 +215,15 @@ def test_gemini_429_becomes_quota_exceeded():
                                              "status": "RESOURCE_EXHAUSTED"}})
     with pytest.raises(QuotaExceeded):
         _backend(_FakeInteractions(exc=exc))(b"jpeg", "prompt")
+
+
+def test_prompt_carries_the_operators_note_and_language_rule():
+    from src.vlm_review import SYSTEM_INSTRUCTION, ReviewRequest, build_prompt
+    req = ReviewRequest(event_id="e", kind="zone_intrusion", reason="inside 'Back door'",
+                        jpeg=b"", site_context="Closed shop; nobody should be at the back door.")
+    text = build_prompt(req)
+    assert text.startswith("About this camera, from its operator: Closed shop")
+    assert "zone_intrusion" in text
+    assert "zone_intrusion" in SYSTEM_INSTRUCTION and "{language} only" in SYSTEM_INSTRUCTION
+    assert "About this camera" not in build_prompt(ReviewRequest(
+        event_id="e", kind="crowd", reason="r", jpeg=b""))
