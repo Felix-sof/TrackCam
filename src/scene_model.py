@@ -106,6 +106,12 @@ class SceneModel:
         self.dwell = np.zeros(shape + (N_DWELL,))
         self.count_hist = np.zeros((TOD_BUCKETS + 1, COUNT_BINS))
         self.exposure_s = np.zeros(TOD_BUCKETS + 1)
+        # Separate days seen per time-of-day bucket: one morning is not
+        # "what mornings are like" (a live camera's first morning fired a
+        # crowd alarm every few minutes as the street filled up as usual).
+        self.count_days = np.zeros(TOD_BUCKETS + 1)       # days with enough watching
+        self.count_day = np.full(TOD_BUCKETS + 1, -1.0)    # day (ordinal) being counted
+        self.count_day_s = np.zeros(TOD_BUCKETS + 1)       # ... and its watching so far
         self.total_samples = 0.0
         # Spots where something person-shaped never moves (statue, poster,
         # mannequin): [u, v, h_norm] -- loitering is never reported there.
@@ -148,10 +154,20 @@ class SceneModel:
         self.dwell[r, c, max(0, min(N_DWELL - 1, b))] += weight
         self._dirty = True
 
-    def add_count(self, count: int, bucket: int, seconds: float) -> None:
-        """One periodic sample of how many people are in view."""
+    def add_count(self, count: int, bucket: int, seconds: float, day: int | None = None,
+                  min_day_s: float = 1800.0) -> None:
+        """One periodic sample of how many people are in view. `day` (a date
+        ordinal) counts separate days: a day counts once this bucket was
+        watched for `min_day_s` on it."""
         self.count_hist[bucket, min(COUNT_BINS - 1, max(0, int(count)))] += 1
         self.exposure_s[bucket] += seconds
+        if day is not None:
+            if self.count_day[bucket] != day:
+                self.count_day[bucket], self.count_day_s[bucket] = day, 0.0
+            before = self.count_day_s[bucket]
+            self.count_day_s[bucket] += seconds
+            if before < min_day_s <= self.count_day_s[bucket]:
+                self.count_days[bucket] += 1
         self._dirty = True
 
     def add_fixture(self, u: float, v: float, h_norm: float) -> None:
@@ -354,7 +370,9 @@ class SceneModel:
                 "total_samples": self.total_samples, "fixtures": self.fixtures,
                 "saved": datetime.now().isoformat(timespec="seconds")}
         arrays = dict(occ=self.occ, dir_hist=self.dir_hist, spd=self.spd, hgt=self.hgt,
-                      dwell=self.dwell, count_hist=self.count_hist, exposure_s=self.exposure_s)
+                      dwell=self.dwell, count_hist=self.count_hist, exposure_s=self.exposure_s,
+                      count_days=self.count_days, count_day=self.count_day,
+                      count_day_s=self.count_day_s)
         if self.signature is not None:
             arrays["signature"] = self.signature
         if self.references:
@@ -372,6 +390,9 @@ class SceneModel:
             m = cls(meta["grid_w"], meta["grid_h"])
             for name in ("occ", "dir_hist", "spd", "hgt", "dwell", "count_hist", "exposure_s"):
                 setattr(m, name, data[name].astype(np.float64))
+            for name in ("count_days", "count_day", "count_day_s"):   # newer files only
+                if name in data:
+                    setattr(m, name, data[name].astype(np.float64))
             m.signature = data["signature"] if "signature" in data else None
             if "reference" in data:
                 ref = data["reference"].astype(np.uint8)
@@ -379,6 +400,37 @@ class SceneModel:
         m.total_samples = float(meta["total_samples"])
         m.fixtures = meta.get("fixtures", [])
         return m
+
+
+def merge_models(models: list["SceneModel"], max_references: int = 6) -> "SceneModel":
+    """One model from several views of the SAME place (a camera that split
+    its picture into "night" and "day" views before views learned to follow
+    the light): statistics add up, fixtures and pictures are pooled."""
+    if not models:
+        raise ValueError("nothing to merge")
+    g = (models[0].grid_w, models[0].grid_h)
+    if any((m.grid_w, m.grid_h) != g for m in models):
+        raise ValueError("models have different grids")
+    out = SceneModel(*g)
+    for name in ("occ", "dir_hist", "spd", "hgt", "dwell", "count_hist", "exposure_s"):
+        setattr(out, name, sum(getattr(m, name) for m in models))
+    out.total_samples = float(sum(m.total_samples for m in models))
+    # Days: the views were watched on the same days, so they don't add up.
+    out.count_days = np.max([m.count_days for m in models], axis=0)
+    out.count_day = np.max([m.count_day for m in models], axis=0)
+    out.count_day_s = np.sum([np.where(m.count_day == out.count_day, m.count_day_s, 0.0)
+                              for m in models], axis=0)
+    out.fixtures = [f for m in models for f in m.fixtures]
+    biggest = max(models, key=lambda m: m.total_samples)
+    out.signature = biggest.signature
+    # Pictures: take them in turns from each view (biggest first), so every
+    # kind of light is kept when there are more than fit.
+    queues = [list(m.references) for m in sorted(models, key=lambda m: -m.total_samples)]
+    while len(out.references) < max_references and any(queues):
+        for q in queues:
+            if q and len(out.references) < max_references:
+                out.references.append(q.pop(0))
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -411,11 +463,21 @@ def view_thumbnail(frame_bgr: np.ndarray) -> np.ndarray:
     return cv2.resize(gray, REF_SIZE, interpolation=cv2.INTER_AREA)
 
 
+_clahe = None
+
+
 def _features(thumb: np.ndarray):
-    global _orb
+    """ORB keypoints of a view picture, after local contrast equalization
+    (CLAHE): the same street at dawn, noon and under Christmas lights then
+    yields corners in the same places. Measured on a live street camera: dawn
+    vs. day went from 54 inliers spanning 29% of the picture (just under the
+    30% needed, so a duplicate view was made) to 163 spanning 55%; night vs.
+    day from 6-12 to 24-27 inliers. Other cities stayed at <= 6."""
+    global _orb, _clahe
     if _orb is None:
-        _orb = cv2.ORB_create(1500)
-    return _orb.detectAndCompute(thumb, None)
+        _orb = cv2.ORB_create(3000)
+        _clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+    return _orb.detectAndCompute(_clahe.apply(thumb), None)
 
 
 def align_views(ref_features, thumb_features):
@@ -433,7 +495,7 @@ def align_views(ref_features, thumb_features):
     if _matcher is None:
         _matcher = cv2.BFMatcher(cv2.NORM_HAMMING)
     good = [p[0] for p in _matcher.knnMatch(da, db, k=2)
-            if len(p) == 2 and p[0].distance < 0.75 * p[1].distance]
+            if len(p) == 2 and p[0].distance < 0.8 * p[1].distance]
     if len(good) < 8:
         return None
     src = np.float32([ka[m.queryIdx].pt for m in good])
@@ -476,7 +538,7 @@ class ViewManager:
                  match_threshold: float = 0.45, stable_threshold: float = 0.45,
                  switch_after: int = 3, max_views: int = 12,
                  min_inliers: int = 12, max_shift: float = 0.02, max_zoom: float = 0.03,
-                 min_spread: float = 0.3, max_references: int = 4, confident_inliers: int = 40):
+                 min_spread: float = 0.3, max_references: int = 6, confident_inliers: int = 40):
         self.directory = Path(directory) if directory else None
         self.grid_w, self.grid_h = grid_w, grid_h
         self.match_threshold = match_threshold
@@ -504,6 +566,7 @@ class ViewManager:
         self.matched = True
         self._last_sig = None
         self._mismatches = 0
+        self._last_good = None        # keypoints of the latest picture that matched the active view
         if self.directory is not None and self.directory.exists():
             for p in sorted(self.directory.glob("view_*.npz")):
                 if p.name.endswith(".tmp.npz"):
@@ -527,6 +590,7 @@ class ViewManager:
             if self.active < 0:
                 self.active = self._new_view(sig, thumb)
             self.matched = True
+            self._last_good = feats
             return True
 
         current = self.views[self.active]
@@ -539,6 +603,18 @@ class ViewManager:
                 ref = 0.97 * current.signature + 0.03 * sig
                 current.signature = ref / max(float(np.linalg.norm(ref)), 1e-6)
                 self._maybe_add_reference(current, thumb)
+            self._last_good = feats
+            return False
+
+        # Not like any stored picture of this view -- but if it lines up
+        # exactly (no shift, no zoom) with what this camera showed a moment
+        # ago, the camera hasn't moved: the light changed (dusk, dawn, a
+        # cloud, street lights). Same view; remember this look too.
+        if self._last_good is not None and self._aligned(self._last_good, feats):
+            self._mismatches = 0
+            self.matched = True
+            self._add_reference(current, thumb, feats)
+            self._last_good = feats
             return False
 
         self.matched = False
@@ -551,7 +627,16 @@ class ViewManager:
         best = self._best_match(sig, feats)
         self.active = best if best >= 0 else self._new_view(sig, thumb)
         self.matched = True
+        self._last_good = feats
         return True
+
+    def _aligned(self, ref_feats, feats) -> bool:
+        a = align_views(ref_feats, feats)
+        if a is None:
+            return False
+        inliers, dx, dy, scale, spread = a
+        return (inliers >= self.min_inliers and max(abs(dx), abs(dy)) <= self.max_shift
+                and abs(scale - 1.0) <= self.max_zoom and spread >= self.min_spread)
 
     def _score(self, model: SceneModel, sig, feats):
         """How well the current picture matches `model`'s view, or None if
@@ -605,9 +690,30 @@ class ViewManager:
             return
         inliers = getattr(self, "_last_inliers", None)
         if inliers is not None and inliers < self.confident_inliers:
-            if len(model.references) >= self.max_references:
-                model.references.pop(1)                   # keep the first, rotate the rest
+            self._add_reference(model, thumb)
+
+    def _add_reference(self, model: SceneModel, thumb, feats=None) -> None:
+        """Add a picture of this view under new light. When full, it replaces
+        the stored picture MOST like it (not simply the oldest), so the view
+        keeps pictures of night, dawn and noon instead of only the last hour
+        -- a camera restarted the next morning must still find a match."""
+        if len(model.references) < self.max_references:
             model.references.append(thumb)
+            return
+        feats = feats if feats is not None else _features(thumb)
+        best_i, best_inl = 1, -1
+        for i in range(1, len(model.references)):         # the first picture is kept
+            ref = model.references[i]
+            key = id(ref)
+            if key not in self._ref_features:
+                self._ref_features[key] = _features(ref)
+            a = align_views(self._ref_features[key], feats)
+            inl = a[0] if a is not None else 0
+            if inl > best_inl:
+                best_i, best_inl = i, inl
+        old = model.references[best_i]
+        self._ref_features.pop(id(old), None)
+        model.references[best_i] = thumb
 
     def save(self) -> None:
         if self.directory is None:

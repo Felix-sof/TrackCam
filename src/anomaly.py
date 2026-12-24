@@ -43,6 +43,7 @@ import numpy as np
 from src.control import clean_control, default_control, hours_active, point_in_polygon
 from src.scene_model import (
     MOVING_SPEED_HS,
+    TOD_UNKNOWN,
     SceneModel,
     ViewManager,
     dir_name,
@@ -120,11 +121,27 @@ class AnomalyConfig:
     # waiting person re-detected under a new ID, or shifting half a step,
     # fired again and again).
     loiter_group_radius_h: float = 2.0
+    # A reported spot stays reported while anyone keeps standing there, and
+    # this long after the last of them left (a waiting group whose members
+    # were re-detected under new IDs fired again exactly 300 s after the first
+    # alarm while the group never moved).
     loiter_repeat_s: float = 300.0
     # A person cut off by the frame edge is only partly seen: their box (and
     # with it their position) is unreliable, and they are usually standing
     # right under the camera. Not judged for loitering.
     edge_margin_frac: float = 0.01
+    # Every place-based judgement (rare zone, wrong way, speed, loitering)
+    # uses the FEET: the bottom of the box. When they can't be seen, that
+    # point is wrong -- measured on a live camera: a person behind a parked
+    # van got their 'feet' on the van's roof (rare zone), a person cut off by
+    # the bottom edge got a box that grew as they stepped in (fast). Such
+    # observations are not judged, nor learned (except, at a frame edge,
+    # where they were -- without height or speed). Hidden feet: the box lost
+    # `occlusion_shrink` of its height within a couple of seconds while its
+    # top stayed put, or it is far shorter than people usually are here.
+    occlusion_shrink: float = 0.75
+    occlusion_top_tol: float = 0.25
+    short_for_spot: float = 0.55
     rare_zone_radius_h: float = 1.5     # a busy spot this many person-heights away = not rare
     min_height_evidence: float = 30.0   # samples before the learned perspective is trusted
     min_height_log_std: float = 0.15    # floor on the height spread (log units)
@@ -132,6 +149,16 @@ class AnomalyConfig:
     perspective_min_log_std: float = 0.25    # ground-plane fallback: x2.1 off at most
     perspective_extrapolation_slack: float = 1.5   # beyond seen rows: x3.1
     crowd_min_excess: int = 3           # crowd needs >= p95 + max(this, 50% of p95) people
+    # Crowd / odd hour compare with THIS time of day on other days: not
+    # judged before this many separate days were watched (for at least
+    # count_min_day_s each) in this 4-hour bucket. Learning goes on meanwhile.
+    count_min_days: int = 2
+    count_min_day_s: float = 1800.0
+    # After a crowd / odd-hour alarm, the same kind stays quiet this long
+    # unless it gets clearly bigger (people drifting around the threshold
+    # fired a new crowd alarm every few minutes on a live camera).
+    scene_repeat_s: float = 1800.0
+    scene_repeat_growth: float = 1.5
     fixture_after_s: float = 1200.0     # never-moving "person" this long = statue/poster
     rush_min_people: int = 3
     rush_min_fraction: float = 0.3
@@ -241,6 +268,8 @@ class _Track(_Alarmable):
         self.last_loiter_t = -math.inf
         self.zone_id = None                    # restricted zone they are in, and since when
         self.zone_since = 0.0
+        self.unreliable_until = -math.inf      # feet unseen: no place-based judging until then
+        self.occl_ref = None                   # (full height, top y) when the feet were hidden
 
 
 class SceneAnomalyMonitor:
@@ -265,7 +294,8 @@ class SceneAnomalyMonitor:
         self._decay_clock = 0.0
         self._ready_since = None
         self._frame_shape = None
-        self._loiter_spots: deque = deque()     # (t, fx, fy, h) of recent loitering alarms
+        self._loiter_spots: list = []           # [last_t, fx, fy, h] of spots with a loitering alarm
+        self._scene_last: dict = {}             # crowd / odd hour -> (last time open, peak count)
         self.paused_reason: str | None = None
         # User control (src/control.py): what may alarm, and where.
         self.control = default_control()
@@ -462,10 +492,16 @@ class SceneAnomalyMonitor:
         # detection, never learn from it.
         implausible = self._implausible_size(u, v, hn)
         tr.implausible = implausible
+        at_edge = self._at_frame_edge(box, W, H)
+        hidden = not at_edge and self._feet_hidden(tr, t, fy, h, u, v, hn)
+        if at_edge or hidden:
+            # the velocity window must be clear of them too before judging again
+            tr.unreliable_until = t + cfg.velocity_window_s
+        feet_ok = t >= tr.unreliable_until
 
         # -- scoring ----------------------------------------------------
         raw: dict[str, float] = {}
-        if self.ready and h >= cfg.min_box_px and not implausible:
+        if self.ready and h >= cfg.min_box_px and not implausible and feet_ok:
             age = t - tr.first_t
             if age >= cfg.min_track_age_s:
                 radius = min(4, math.ceil(cfg.rare_zone_radius_h * hn * model.grid_h))
@@ -502,7 +538,6 @@ class SceneAnomalyMonitor:
 
             if (dwell >= cfg.loiter_min_s and not tr.fixture
                     and self._ready_since is not None and tr.anchor[0] >= self._ready_since
-                    and not self._at_frame_edge(box, W, H)
                     and not model.is_fixture(tr.anchor[4], tr.anchor[5], hn)):
                 if dwell >= cfg.fixture_after_s:
                     # Nothing alive stands perfectly in one spot this long while
@@ -524,8 +559,11 @@ class SceneAnomalyMonitor:
         # Statistical "unusual" only: a user's restricted zone says nothing
         # about what is normal here, so it doesn't stop learning.
         suspicious = (max((s for k, s in raw.items() if k != ZONE), default=0.0) >= 0.3
-                      or any(k != ZONE for k in tr.events) or implausible)
-        tr.pending.append((t, u, v, hn, speed, direction, suspicious))
+                      or any(k != ZONE for k in tr.events) or implausible or hidden)
+        if feet_ok:
+            tr.pending.append((t, u, v, hn, speed, direction, suspicious))
+        else:                       # where they are, roughly -- not how tall or fast
+            tr.pending.append((t, u, v, 0.0, None, None, suspicious))
 
         # -- user-drawn restricted zones (rules, judged even while learning)
         zone = self._restricted_zone_at(u, v, wall) if not implausible else None
@@ -560,26 +598,38 @@ class SceneAnomalyMonitor:
                 started.append(ev)
                 if kind == LOITER:
                     _at, ax, ay, ah, _u, _v = tr.anchor
-                    self._loiter_spots.append((t, ax, ay, ah))
+                    self._loiter_spots.append([t, ax, ay, ah])
                     tr.last_loiter_t = t
+        self._refresh_loiter_spots(tr, t)
         return started
 
     # -- loitering: one alarm per group / spot ---------------------------
     def _loiter_already_reported(self, tr: _Track, t: float) -> bool:
-        """Is this person's spot already covered by a recent loitering alarm
-        -- their own (re-detected, or shifted half a step) or a group
-        member's? The score still runs (so they are not learned as normal);
-        only a second alarm is held back."""
+        """Is this person's spot already covered by a loitering alarm --
+        their own (re-detected, or shifted half a step) or a group member's,
+        made while someone has been standing there ever since? The score
+        still runs (so they are not learned as normal); only a second alarm
+        is held back."""
         cfg = self.cfg
         if t - tr.last_loiter_t < cfg.loiter_repeat_s:
             return True
-        while self._loiter_spots and t - self._loiter_spots[0][0] >= cfg.loiter_repeat_s:
-            self._loiter_spots.popleft()
+        self._loiter_spots = [sp for sp in self._loiter_spots if t - sp[0] < cfg.loiter_repeat_s]
         if tr.anchor is None:
             return False
         _at, ax, ay, ah, _u, _v = tr.anchor
         return any(math.hypot(ax - sx, ay - sy) <= cfg.loiter_group_radius_h * max(ah, sh)
                    for _st, sx, sy, sh in self._loiter_spots)
+
+    def _refresh_loiter_spots(self, tr: _Track, t: float) -> None:
+        """Someone standing (a while) at a reported spot keeps it reported."""
+        if not self._loiter_spots or tr.anchor is None:
+            return
+        at, ax, ay, ah, _u, _v = tr.anchor
+        if t - at < self.cfg.loiter_min_s / 3.0:
+            return
+        for sp in self._loiter_spots:
+            if math.hypot(ax - sp[1], ay - sp[2]) <= self.cfg.loiter_group_radius_h * max(ah, sp[3]):
+                sp[0] = t
 
     def _stationary_neighbours(self, tr: _Track, t: float) -> int:
         """How many other people have been standing near this one for a while."""
@@ -595,6 +645,28 @@ class SceneAnomalyMonitor:
                     and math.hypot(ax - ox, ay - oy) <= self.cfg.loiter_group_radius_h * max(ah, oh)):
                 n += 1
         return n
+
+    def _feet_hidden(self, tr: _Track, t: float, fy: float, h: float, u: float, v: float,
+                     hn: float) -> bool:
+        cfg = self.cfg
+        top = fy - h
+        if tr.occl_ref is not None:
+            full_h, full_top = tr.occl_ref
+            if h >= 0.85 * full_h or abs(top - full_top) > 0.5 * full_h:
+                tr.occl_ref = None              # feet back in view, or they moved on
+            else:
+                return True
+        prior = [(hh, yy - hh) for ti, _x, yy, hh in tr.hist if t - 3.0 <= ti < t - 0.4]
+        if len(prior) >= 3:
+            full_h = float(np.median([p[0] for p in prior]))
+            full_top = float(np.median([p[1] for p in prior]))
+            if h < cfg.occlusion_shrink * full_h and abs(top - full_top) < cfg.occlusion_top_tol * full_h:
+                tr.occl_ref = (full_h, full_top)
+                return True
+        n, expected, _log_std = self.model.expected_height(u, v) if self.model is not None \
+            else (0, None, None)
+        return (n >= cfg.min_height_evidence and expected is not None
+                and hn < cfg.short_for_spot * expected)
 
     def _at_frame_edge(self, box, W: int, H: int) -> bool:
         x1, y1, x2, y2 = box
@@ -720,7 +792,9 @@ class SceneAnomalyMonitor:
             n = int(np.median([c for _t, c in self._counts]))
             if self.ready:
                 p, exposure, p95 = model.count_tail(n, bucket)
-                if exposure >= cfg.min_count_exposure_s and n > 0:
+                enough_days = (bucket == TOD_UNKNOWN          # a video file: no days to count
+                               or model.count_days[bucket] >= cfg.count_min_days)
+                if exposure >= cfg.min_count_exposure_s and enough_days and n > 0:
                     s = score_from_p(p, cfg.p_lo, cfg.p_hi)
                     when = tod_label(bucket)
                     if p95 == 0:
@@ -734,17 +808,25 @@ class SceneAnomalyMonitor:
                             f"{n} people in view; normally at most {p95} ({when})", f"CROWD {n}")
             if not any(k in self.scene.events for k in (CROWD, ODD_HOUR)) \
                     and max(raw.get(CROWD, 0.0), raw.get(ODD_HOUR, 0.0)) < 0.3:
-                model.add_count(n, bucket, interval)
+                model.add_count(n, bucket, interval,
+                                day=wall.date().toordinal() if wall is not None else None,
+                                min_day_s=cfg.count_min_day_s)
             for kind in (CROWD, ODD_HOUR):
+                last = self._scene_last.get(kind)
+                repeat = (last is not None and t - last[0] < cfg.scene_repeat_s
+                          and n < cfg.scene_repeat_growth * last[1])
                 ev = self._step_alarm(self.scene, kind, raw.get(kind, 0.0), cfg.count_interval_s,
                                       t, wall, target=None, frame=frame,
-                                      may_start=self._kind_allowed(kind))
+                                      may_start=self._kind_allowed(kind) and not repeat)
                 if ev is not None:
                     started.append(ev)
+                if kind in self.scene.events:
+                    self._scene_last[kind] = (t, max(n, last[1] if last is not None
+                                                      and t - last[0] < cfg.scene_repeat_s else 0))
 
         # Group rush: several people at once well above this spot's usual speed.
         recent = [tr for tr in self.tracks.values()
-                  if t - tr.last_seen_t <= 1.0 and not tr.implausible]
+                  if t - tr.last_seen_t <= 1.0 and not tr.implausible and t >= tr.unreliable_until]
         moving = [tr for tr in recent if tr.speed is not None and tr.speed >= MOVING_SPEED_HS]
         fast = [tr for tr in moving
                 if tr.speed_z is not None and t - tr.speed_z_t <= 1.0 and tr.speed_z >= cfg.rush_z
@@ -895,6 +977,7 @@ class SceneAnomalyMonitor:
         self.scene = _Alarmable()
         self._counts.clear()
         self._loiter_spots.clear()
+        self._scene_last.clear()
         self._ready_since = None
 
     def end_all_tracks(self, t: float | None = None, wall: datetime | None = None) -> None:

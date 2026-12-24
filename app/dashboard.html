@@ -254,6 +254,9 @@
   .occ .dot { position: absolute; width: 9px; height: 9px; border-radius: 50%; background: var(--accent);
     box-shadow: 0 0 0 2px var(--card); transform: translate(-50%, -50%); pointer-events: none; }
   .occ .peak { position: absolute; right: 0; top: -2px; color: var(--muted); font-size: 12px; }
+  .fpsnow { display: flex; align-items: baseline; gap: 6px; margin-bottom: 6px; }
+  .fpsnow b { font-size: 26px; font-variant-numeric: tabular-nums; }
+  .fpsnow .sub { margin-left: auto; font-size: 12px; }
 
   /* ---------- labels on alarms ---------- */
   .tag { position: absolute; left: 10px; top: 10px; padding: 3px 9px; border-radius: 999px; font-size: 12px;
@@ -413,6 +416,12 @@
         <div class="occ" id="occ" role="img"></div>
         <div class="axis"><span id="occFrom"></span><span id="occTo"></span></div>
       </div>
+      <div id="fpsBox" hidden>
+        <h2 data-t="fpsChart" style="margin-bottom:8px"></h2>
+        <div class="fpsnow"><b id="fpsNow">-</b><span id="fpsUnit"></span><span class="sub" id="fpsDet"></span></div>
+        <div class="occ" id="fpsChart" role="img"></div>
+        <div class="axis"><span id="fpsFrom"></span><span id="fpsTo"></span></div>
+      </div>
       <div class="stats" id="stats"></div>
       <div class="sub" id="labelLine"></div>
     </aside>
@@ -568,6 +577,8 @@ const T = {
         confirmStop: c => `"${c}" kamerası durdurulsun mu? Öğrendikleri kaydedilir; sonra buradan tekrar başlatabilirsin.`,
         drawText: n => n < 3 ? `Bölgenin köşelerine tıkla (${n}/3+)` : `${n} köşe · ilk noktaya tıkla ya da Bitir`,
         applied: "Uygulandı", applying: "İletiliyor…", offline: "Kamera kapalı",
+        fpsChart: "İşleme hızı · canlı, son 10 dk", fpsUnit: "kare/sn",
+        fpsDet: x => `dedektör tek başına ${x}`, fpsTip: (t, x) => `${t} · ${x} kare/sn`,
         peopleChart: "Kişi sayısı · son 24 saat", peak: n => `en çok ${n}`, occTip: (t, m, x) => `${t} · ort. ${m} · en çok ${x} kişi`,
         yourCall: "Senin kararın", lImportant: "Önemli", lHarmless: "Zararsız", lFalse: "Hatalı alarm",
         normalHere: k => `Bu noktada “${k}” alarmlarını bir daha verme`, normalDone: "Bu nokta artık normal sayılıyor ✓",
@@ -614,6 +625,8 @@ const T = {
         confirmStop: c => `Stop camera "${c}"? What it learned is saved; you can start it again from here.`,
         drawText: n => n < 3 ? `Click the corners of the zone (${n}/3+)` : `${n} corners · click the first point or Finish`,
         applied: "Applied", applying: "Sending…", offline: "Camera off",
+        fpsChart: "Processing speed · live, last 10 min", fpsUnit: "frames/s",
+        fpsDet: x => `detector alone ${x}`, fpsTip: (t, x) => `${t} · ${x} frames/s`,
         peopleChart: "People in view · last 24 h", peak: n => `peak ${n}`, occTip: (t, m, x) => `${t} · avg ${m} · peak ${x}`,
         yourCall: "Your call", lImportant: "Important", lHarmless: "Harmless", lFalse: "False alarm",
         normalHere: k => `Stop “${k}” alarms at this spot`, normalDone: "This spot now counts as normal ✓",
@@ -698,7 +711,7 @@ function applyLang() {
   $("more").textContent = t("more");
 }
 $("lang").onclick = () => { lang = lang === "tr" ? "en" : "tr"; localStorage.setItem("tc-lang", lang);
-  applyLang(); renderAll(); renderLive(); renderControls(); renderZones(); renderOcc();
+  applyLang(); renderAll(); renderLive(); renderControls(); renderZones(); renderOcc(); renderFps();
   if ($("sdlg").open) renderSettings(); };
 
 function tick() {
@@ -730,24 +743,36 @@ function renderCams() {
     state.camera = b.dataset.cam; localStorage.setItem("tc-cam", state.camera);
     state.seen.clear(); state.first = true; state.limit = 60; state.control = null; state.controlSig = "";
     state.occ = null; state.power = null; cancelDraw();
-    $("liveImg").classList.remove("ready"); renderCams(); renderLive(); loadEvents(); loadControl(); loadOcc();
+    $("liveImg").classList.remove("ready"); renderCams(); renderLive(); renderFps(); loadEvents(); loadControl(); loadOcc();
   });
   $("addCam").onclick = () => openAdd("");
+}
+// The camera writes a new picture ~5 times a second: fetch the next one as
+// soon as the last has arrived (slower when the camera is off or the tab hidden).
+let liveTimer = null, liveBusy = false;
+function pumpLive() {
+  clearTimeout(liveTimer); liveTimer = null;
+  const cam = state.cams.find(c => c.camera_id === state.camera);
+  if (!cam || !cam.has_live || document.hidden) { liveTimer = setTimeout(pumpLive, 1000); return; }
+  liveBusy = true;
+  const id = cam.camera_id, next = new Image();
+  const done = ok => { liveBusy = false; liveTimer = setTimeout(pumpLive, ok && isFresh(cam) ? 150 : 2000); };
+  next.onload = () => {
+    if (state.camera === id) {
+      $("liveImg").src = next.src; $("liveImg").classList.add("ready");
+      if (next.naturalWidth) $("live").style.aspectRatio = `${next.naturalWidth} / ${next.naturalHeight}`;
+    }
+    done(true);
+  };
+  next.onerror = () => done(false);
+  next.src = `/live/${encodeURIComponent(id)}?t=${Date.now()}`;
 }
 function renderLive() {
   const cam = state.cams.find(c => c.camera_id === state.camera);
   const s = cam && cam.status;
   const fresh = isFresh(cam);
   $("liveEmpty").innerHTML = cam && cam.has_live ? "" : t("noLive");
-  if (cam && cam.has_live) {
-    const next = new Image();
-    next.onload = () => {
-      $("liveImg").src = next.src; $("liveImg").classList.add("ready");
-      if (next.naturalWidth) $("live").style.aspectRatio = `${next.naturalWidth} / ${next.naturalHeight}`;
-    };
-    next.onerror = () => setTimeout(() => { next.src = `/live/${encodeURIComponent(cam.camera_id)}?t=${Date.now()}`; }, 400);
-    next.src = `/live/${encodeURIComponent(cam.camera_id)}?t=${Date.now()}`;
-  }
+  if (cam && cam.has_live && liveTimer === null && !liveBusy) pumpLive();
   const pills = [];
   if (s) {
     pills.push(`<span class="pill ${fresh ? "" : "stale"}"><span class="rec"></span>${fresh ? t("live") : t("stale")}</span>`);
@@ -1315,6 +1340,67 @@ async function loadOcc() {
   try { state.occ = await (await fetch(`/api/occupancy/${camPath()}?hours=24`)).json(); } catch { return; }
   renderOcc();
 }
+// Real frames analysed per second, sampled every second while the page is open.
+state.fps = {};
+async function loadFps() {
+  if (document.hidden) return;
+  let cams;
+  try { cams = await (await fetch("/api/cameras")).json(); } catch { return; }
+  const now = Date.now();
+  for (const c of cams) {
+    const s = c.status;
+    if (!isFresh(c) || !s || s.fps == null) continue;
+    const h = state.fps[c.camera_id] || (state.fps[c.camera_id] = []);
+    h.push({ t: now, fps: s.fps, det: s.detector_fps });
+    while (h.length && h[0].t < now - 600e3) h.shift();
+  }
+  renderFps();
+}
+const fmtNum = x => String(Math.round(x * 10) / 10).replace(".", lang === "tr" ? "," : ".");
+function renderFps() {
+  const h = state.fps[state.camera] || [];
+  $("fpsBox").hidden = h.length < 2;
+  if (h.length < 2) return;
+  const last = h[h.length - 1];
+  $("fpsNow").textContent = fmtNum(last.fps);
+  $("fpsUnit").textContent = t("fpsUnit");
+  $("fpsDet").textContent = last.det != null ? T[lang].fpsDet(fmtNum(last.det)) : "";
+  const t0 = h[0].t, span = Math.max(last.t - t0, 1);
+  const top = Math.max(10, ...h.map(x => x.fps)) * 1.15;
+  const X = x => (x.t - t0) / span * 1000, Y = x => 100 - x.fps / top * 100;
+  let line = "", area = "", seg = [];
+  const flush = () => {
+    if (!seg.length) return;
+    const d = seg.map((x, i) => `${i ? "L" : "M"}${X(x).toFixed(1)},${Y(x).toFixed(1)}`).join("");
+    line += d; area += `${d}L${X(seg[seg.length - 1]).toFixed(1)},100L${X(seg[0]).toFixed(1)},100Z`;
+    seg = [];
+  };
+  h.forEach((x, i) => { if (i && x.t - h[i - 1].t > 5e3) flush(); seg.push(x); });   // a gap: page hidden, camera off
+  flush();
+  const box = $("fpsChart");
+  box.innerHTML = `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true">
+      <defs><linearGradient id="fpsFill" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#67e8c3" stop-opacity=".35"/><stop offset="1" stop-color="#67e8c3" stop-opacity="0"/></linearGradient></defs>
+      <line class="grid" x1="0" y1="100" x2="1000" y2="100"/>
+      <path class="area" style="fill:url(#fpsFill)" d="${area}"/><path class="line" d="${line}"/>
+      <line class="cross" id="fpsCross" x1="0" x2="0" y1="0" y2="100" visibility="hidden"/></svg>
+    <i class="dot" id="fpsDot" hidden></i><span class="tip" id="fpsTip" hidden></span>`;
+  box.setAttribute("aria-label", `${t("fpsChart")}: ${fmtNum(last.fps)} ${t("fpsUnit")}`);
+  const hm = ms => new Date(ms).toLocaleTimeString(lang === "tr" ? "tr-TR" : "en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  $("fpsFrom").textContent = hm(t0); $("fpsTo").textContent = hm(last.t);
+  box.onmousemove = ev => {
+    const r = box.getBoundingClientRect(), fx = (ev.clientX - r.left) / r.width * 1000;
+    let best = h[0];
+    for (const x of h) if (Math.abs(X(x) - fx) < Math.abs(X(best) - fx)) best = x;
+    const px = X(best) / 1000 * r.width, py = Y(best) / 100 * r.height;
+    $("fpsCross").setAttribute("x1", X(best)); $("fpsCross").setAttribute("x2", X(best));
+    $("fpsCross").setAttribute("visibility", "visible");
+    Object.assign($("fpsDot").style, { left: px + "px", top: py + "px" }); $("fpsDot").hidden = false;
+    $("fpsTip").textContent = T[lang].fpsTip(hm(best.t), fmtNum(best.fps));
+    Object.assign($("fpsTip").style, { left: Math.min(Math.max(px, 70), r.width - 70) + "px" }); $("fpsTip").hidden = false;
+  };
+  box.onmouseleave = () => { $("fpsCross").setAttribute("visibility", "hidden"); $("fpsDot").hidden = true; $("fpsTip").hidden = true; };
+}
 function renderOcc() {
   const b = (state.occ && state.occ.buckets) || [];
   $("occBox").hidden = b.length < 2;
@@ -1366,6 +1452,7 @@ loadCams().then(async () => {
 setInterval(() => loadCams().then(loadControl), 3000);
 setInterval(loadEvents, 5000);
 setInterval(loadOcc, 60000);
+setInterval(loadFps, 1000);
 </script>
 </body>
 </html>

@@ -10,9 +10,10 @@ never fire anything.
 """
 
 import copy
-from datetime import datetime
+from datetime import datetime, timedelta
 import math
 import random
+import time
 
 import cv2
 import numpy as np
@@ -35,6 +36,7 @@ class Person:
     def __init__(self, pid, x, y, vx, pause_at=None, pause_s=0.0, h=PERSON_H):
         self.id, self.x, self.y, self.vx, self.h = pid, x, y, vx, h
         self.vy = 0.0
+        self.cut = 0                   # pixels of the box's bottom hidden (behind a car)
         self.pause_at, self.pause_left = pause_at, pause_s
 
     def step(self, dt):
@@ -45,7 +47,7 @@ class Person:
         self.y += self.vy * dt
 
     def box(self):
-        return (int(self.x - 20), int(self.y - self.h), int(self.x + 20), int(self.y))
+        return (int(self.x - 20), int(self.y - self.h), int(self.x + 20), int(min(self.y - self.cut, H)))
 
     def gone(self):
         return self.x < -30 or self.x > W + 30
@@ -61,6 +63,8 @@ class Street:
         self.extra: list[Person] = []
         self.next_id = 1
         self.started = []
+        self.wall0 = None              # wall-clock time at stream time `wall_t0` (None: unknown)
+        self.wall_t0 = 0.0
 
     def _spawn(self):
         right = self.rng.random() < 0.5
@@ -88,7 +92,9 @@ class Street:
             self.extra = [p for p in self.extra if not p.gone()]
             everyone = self.people + self.extra
             statuses = [{"id": p.id, "box": p.box()} for p in everyone]
-            self.started += self.m.update(None, statuses, self.t, frame_shape=SHAPE,
+            wall = (self.wall0 + timedelta(seconds=self.t - self.wall_t0)
+                    if self.wall0 is not None else None)
+            self.started += self.m.update(None, statuses, self.t, wall=wall, frame_shape=SHAPE,
                                           detection_count=len(everyone))
             self.t += DT
         return self.started
@@ -542,10 +548,32 @@ def test_memory_store_survives_a_locked_database(tmp_path):
     other = sqlite3.connect(str(path))
     other.execute("BEGIN EXCLUSIVE")              # another camera mid-commit
     store.add_occupancy(0, 1.0, None, 3)          # must not raise
-    assert store.dropped_writes >= 1
+    assert store.failed_flushes >= 1              # ... the row waits, it isn't lost
     other.rollback()
     other.close()
     store.add_occupancy(0, 2.0, None, 4)
+    assert [r["count"] for r in store.query("SELECT count FROM occupancy ORDER BY t")] == [3, 4]
+    assert store.dropped_writes == 0
+    store.close()
+
+
+def test_memory_store_never_makes_the_camera_wait(tmp_path):
+    """Another camera holding the file must not stall this one's frame
+    loop: writes only queue; the background writer retries."""
+    import sqlite3
+    path = tmp_path / "memory.sqlite"
+    store = MemoryStore(path, camera_id="cam-a", commit_every_s=0.05, busy_timeout_s=0.5)
+    other = sqlite3.connect(str(path))
+    other.execute("BEGIN EXCLUSIVE")
+    t0 = time.perf_counter()
+    for i in range(200):
+        store.add_occupancy(0, float(i), None, i)
+    assert time.perf_counter() - t0 < 0.1
+    time.sleep(0.3)
+    other.rollback()
+    other.close()
+    rows = store.query("SELECT count(*) AS n FROM occupancy")
+    assert rows[0]["n"] == 200 and store.dropped_writes == 0
     store.close()
 
 
@@ -609,3 +637,151 @@ def test_loiter_threshold_from_control(street):
     stander = street.add(Person(0, 640, 410, 0.0))
     street.run(120)
     assert LOITER not in street.kinds_for(stander)
+
+
+# ----------------------------------------------------------------------
+# Hidden feet, crowd days and repeats, occupied loitering spots, lighting.
+
+def test_hidden_feet_are_not_judged_or_learned(street):
+    """Someone behind a parked car: the box's bottom (their 'feet') is the
+    car's roof. Still a believable size for a person there -- so only the
+    sudden shrink with the head staying put gives it away."""
+    behind_car = street.add(Person(0, 640, 600, 0.0))
+    street.run(3)
+    behind_car.cut = 30                          # top stays, bottom 30 px higher
+    hid_at = street.t
+    street.run(10)
+    tr = street.m.tracks[behind_car.id]
+    assert tr.occl_ref is not None
+    assert all(p[6] for p in tr.pending if p[0] > hid_at + 0.5)   # none of it is learned
+    assert street.kinds_for(behind_car) == set()
+    behind_car.cut = 0                           # steps out from behind it
+    street.run(3)
+    assert tr.occl_ref is None
+
+
+def test_runner_along_the_bottom_edge_is_not_judged(street):
+    """Cut off by the bottom of the picture: where they really are, and how
+    fast they go, is unknown."""
+    runner = street.add(Person(0, 100, H + 10, 3.0 * PERSON_H))   # feet just out of view
+    street.run(4)
+    assert street.kinds_for(runner) == set()
+    tr = street.m.tracks[runner.id]
+    assert tr.pending and all(p[3] == 0.0 and p[4] is None for p in tr.pending)  # no height, no speed
+    assert street.t < tr.unreliable_until             # not judged while cut off
+
+
+def _crowd_day(monitor, start, normal_s, crowd_s, min_day_s=60.0):
+    m = copy.deepcopy(monitor)
+    m.cfg.count_min_day_s = min_day_s
+    s = Street(m, seed=21, t=start[1])
+    s.wall0, s.wall_t0 = start[0], start[1]
+    return m, s
+
+
+def test_crowd_waits_for_more_than_one_day_of_this_hour(learned):
+    monitor, t = learned
+    day1 = datetime(2026, 12, 21, 9, 0)
+    m, s = _crowd_day(monitor, (day1, t), 0, 0)
+    s.run(320)                                    # first morning: 320 s watched
+    s.run(30, crowd=30)
+    assert CROWD not in {e.kind for e in s.started}      # one morning isn't "mornings"
+
+    m, s = _crowd_day(monitor, (day1, t), 0, 0)
+    s.run(320)
+    s.wall0, s.wall_t0 = datetime(2026, 12, 22, 9, 0), s.t   # the next morning
+    s.run(100)
+    assert m.model.count_days[2] == 2
+    s.run(30, crowd=30)
+    assert CROWD in {e.kind for e in s.started}
+
+
+def test_crowd_alarm_does_not_repeat_unless_it_grows(street):
+    street.run(30, crowd=30)
+    assert [e.kind for e in street.started].count(CROWD) == 1
+    street.run(60, crowd=8)                       # thins out: the alarm ends
+    assert CROWD not in street.m.scene.events
+    street.run(30, crowd=30)                      # the same crowd again, minutes later
+    assert [e.kind for e in street.started].count(CROWD) == 1
+    street.run(30, crowd=60)                      # twice as many: that is news
+    assert [e.kind for e in street.started].count(CROWD) == 2
+
+
+def test_spot_stays_reported_while_someone_keeps_standing_there(street):
+    street.m.cfg.loiter_repeat_s = 120.0
+    first = street.add(Person(0, 640, 410, 0.0))
+    street.run(75)
+    assert LOITER in street.kinds_for(first)
+    second = street.add(Person(0, 655, 412, 0.0))     # joins the group
+    street.run(40)
+    first.vx = PERSON_H                               # the first one leaves ...
+    street.run(150)                                   # ... the group stays, well past 120 s
+    assert LOITER not in street.kinds_for(second)
+    second.vx = PERSON_H                              # everyone gone
+    street.run(140)
+    third = street.add(Person(0, 645, 410, 0.0))      # a new person, much later
+    street.run(75)
+    assert LOITER in street.kinds_for(third)
+
+
+def test_light_change_keeps_the_view(tmp_path):
+    """The stored pictures stop matching (dusk), but the picture lines up
+    exactly with the one a moment ago: the camera did not move."""
+    a = _textured_scene(10)
+    vm = ViewManager(tmp_path, switch_after=2)
+    vm.observe(a)
+    n_refs = len(vm.model.references)
+    real_score = vm._score
+    vm._score = lambda model, sig, feats: None        # nothing stored matches any more
+    dusk = (a * 0.6).astype(np.uint8)
+    for _ in range(4):
+        assert not vm.observe(dusk)
+    assert vm.active == 0 and vm.matched and len(vm.views) == 1
+    assert len(vm.model.references) > n_refs          # dusk is remembered
+    shifted = cv2.warpAffine(dusk, np.float32([[1, 0, -0.09 * 1280], [0, 1, 0.04 * 720]]),
+                             (1280, 720), borderMode=cv2.BORDER_REFLECT)
+    vm._score = real_score
+    changed = [vm.observe(shifted) for _ in range(4)]  # a real move is still a new view
+    assert any(changed) and vm.active == 1
+
+
+def test_references_keep_variety(tmp_path):
+    vm = ViewManager(tmp_path, max_references=3)
+    vm.observe(_textured_scene(11))
+    model = vm.model
+    first = model.references[0]
+    for k in range(5):
+        vm._add_reference(model, cv2.cvtColor(_textured_scene(20 + k), cv2.COLOR_BGR2GRAY)[::2, ::2]
+                          [:270, :480].copy())
+    assert len(model.references) == 3 and model.references[0] is first
+
+
+def test_days_seen_survive_save_and_load(tmp_path):
+    m = SceneModel()
+    for day in (100, 100, 101):
+        m.add_count(3, 2, 1000.0, day=day, min_day_s=1500.0)
+    assert m.count_days[2] == 1                       # day 100 reached 2000 s, day 101 only 1000
+    m.save(tmp_path / "v.npz")
+    assert SceneModel.load(tmp_path / "v.npz").count_days[2] == 1
+
+
+def test_merging_views_of_the_same_place(tmp_path):
+    from app.merge_views import merge_views
+    views = tmp_path / "views"
+    a, b, c = SceneModel(), SceneModel(), SceneModel()
+    a.add_sample(0.5, 0.5, 0.1, 1.0, 0.0)
+    b.add_sample(0.5, 0.5, 0.1, 1.0, 0.0)
+    b.add_count(4, 2, 2000.0, day=7, min_day_s=1800.0)
+    c.add_sample(0.1, 0.1, 0.1, None, None)
+    a.references = [np.zeros((270, 480), np.uint8)]
+    b.references = [np.full((270, 480), 200, np.uint8)]
+    for i, m in enumerate((a, c, b)):          # views 0 and 2 are the same place
+        m.save(views / f"view_{i:02d}.npz")
+    backup = merge_views(views, [0, 2])
+    assert len(list(backup.glob("view_*.npz"))) == 3
+    vm = ViewManager(views)
+    assert len(vm.views) == 2
+    merged, other = vm.views
+    assert merged.total_samples == 2 and merged.count_days[2] == 1
+    assert len(merged.references) == 2
+    assert other.total_samples == 1

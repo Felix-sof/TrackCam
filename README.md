@@ -71,9 +71,10 @@ Design points:
   they were scored unusual -- an hour of loitering doesn't teach the camera that
   loitering is normal. The model also forgets slowly (14-day half-life), so a
   permanent change in the scene is eventually accepted.
-- **Camera views**: each distinct view (PTZ preset, a webcam cycling angles, often
-  day vs. night) gets its own model, recognized by an edge-map signature; nothing is
-  learned or judged while the camera is moving.
+- **Camera views**: each distinct view (PTZ preset, a webcam cycling angles) gets its
+  own model, recognized by aligning keypoints of the static scene; a change of light
+  (dawn, dusk, street lights) stays the same view. Nothing is learned or judged while
+  the camera is moving.
 - **Statues and posters**: a "person" that never moves for 20 minutes is recorded as
   a fixture and never reported as loitering.
 - **Local, anonymous tracking**: scene mode disables appearance-based re-locking of
@@ -179,6 +180,36 @@ for the spot, of no interest to a guard. What changed:
   been carried over to whoever stood in the same place afterwards.
 - Two cameras sharing one `memory.sqlite` crashed one of them ("database is
   locked"); writers now wait, and a failed memory write never stops a camera.
+
+### Field test: a pub street from dawn to afternoon
+
+A public live stream of a busy pub street, watched through a whole morning with
+Gemini reviewing every alarm: 37 alarms, none of real concern (Gemini agreed).
+Each kind of false alarm was traced to a cause:
+
+- **Feet out of sight**: a person behind a parked van got their "feet" on the van's
+  roof (rare zone); one cut off by the bottom edge got a box that grew as they
+  stepped in (fast). Place-based checks (rare zone, wrong way, speed, loitering) now
+  skip anyone touching the frame edge or whose box suddenly lost a quarter of its
+  height with the head staying put (or who is far shorter than people are here), and
+  such observations are not learned.
+- **One morning is not "mornings"**: crowd alarms fired every few minutes as the
+  street filled up as usual, judged against a baseline from that same morning.
+  Crowd / odd-hour now need at least two separate days of this 4-hour slot, and stay
+  quiet for 30 min after an alarm unless the count grows 1.5x.
+- **A waiting group fired again after exactly 5 minutes**: members re-detected under
+  new IDs. A reported spot now stays reported while anyone keeps standing there.
+- **Dawn made a new "view"**: the camera re-learned from zero twice in one morning.
+  Keypoints are now taken after local contrast equalization (dawn vs. day: 54 -> 163
+  matching points), a picture that lines up exactly with the one a moment ago is the
+  same view under new light, and a view keeps pictures of night, dawn and noon.
+  Views that were already split this way can be merged (stop the camera first; a
+  backup is made): `python app/merge_views.py --scene scenes --camera <id> --views 0 1 2`.
+- **Three cameras ran at 2 frames/s, not 20**: each held the shared memory file
+  locked while batching writes, so the others waited inside their frame loop (73 s
+  of a 126 s run). Rows are now queued and written by a background thread in one
+  short transaction; the dashboard shows the real frame rate (with a live chart of the
+  last 10 minutes), and its live picture refreshes several times a second.
 
 ### Field test: a live street camera (34 min)
 

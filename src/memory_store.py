@@ -10,20 +10,25 @@ answered from: "how many people crossed the square between 18:00 and
 No faces, embeddings or crops of uninvolved people are stored -- tracks are
 anonymous ground-plane paths in normalized frame coordinates.
 
-Writes are batched: commit() runs at most every `commit_every_s` seconds
-(and on close), so a busy scene doesn't fsync on every row.
+Writes never block the camera. Rows are queued in memory and a background
+thread writes them every `commit_every_s` seconds in ONE short transaction
+(milliseconds). The earlier design kept a write transaction open for the
+whole batch window: with three cameras on one file each held the lock for
+up to 5 s while the others waited inside their frame loop -- measured, 73 s
+of a 126 s run spent waiting, a pipeline able to do 20 frames/s ran at 2.
 
-Several cameras may share one file (one process each). A writer waits up
-to `busy_timeout_s` for another camera's batch to commit; if a write still
-fails, it is dropped with a warning -- losing a memory row must never stop
-a camera (two cameras on one file crashed one of them with "database is
-locked" before this).
+Several cameras may share one file (one process each). A flush that finds
+the file locked keeps its rows and tries again on the next round; rows are
+only dropped (with a warning) if the queue grows past `max_pending` --
+losing a memory row must never stop a camera. With commit_every_s=0 every
+write is flushed at once, on the caller's thread (tests).
 """
 
 from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -68,22 +73,32 @@ def _iso(dt: datetime | None) -> str | None:
 
 class MemoryStore:
     def __init__(self, path: str | Path, camera_id: str, source: str | None = None,
-                 commit_every_s: float = 5.0, busy_timeout_s: float = 30.0):
+                 commit_every_s: float = 5.0, busy_timeout_s: float = 30.0,
+                 max_pending: int = 50000):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.camera_id = camera_id
         self.session_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + f"{int(time.time() * 1000) % 1000:03d}"
-        self.dropped_writes = 0
-        self._conn = sqlite3.connect(str(self.path), timeout=busy_timeout_s)
+        self.dropped_writes = 0          # rows lost for good (queue overflow)
+        self.failed_flushes = 0          # flushes that found the file locked (rows kept)
+        self._commit_every_s = commit_every_s
+        self._max_pending = max_pending
+        self._pending: list[tuple[str, tuple]] = []
+        self._qlock = threading.Lock()   # guards _pending
+        self._dblock = threading.Lock()  # guards the connection
+        self._conn = sqlite3.connect(str(self.path), timeout=busy_timeout_s,
+                                     isolation_level=None, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
         self._migrate()
         self._conn.execute(
             "INSERT INTO sessions (id, camera_id, source, started_wall) VALUES (?, ?, ?, ?)",
             (self.session_id, camera_id, source, _iso(datetime.now())))
-        self._commit_every_s = commit_every_s
-        self._last_commit = time.monotonic()
-        self._conn.commit()
+        self._stop = threading.Event()
+        self._thread = None
+        if commit_every_s > 0:
+            self._thread = threading.Thread(target=self._writer, name="MemoryStore", daemon=True)
+            self._thread.start()
 
     # -- writes ----------------------------------------------------------
     def add_track(self, row: dict) -> None:
@@ -139,31 +154,69 @@ class MemoryStore:
              review.reviewed_wall, review.latency_s, review.error))
 
     def _write(self, sql: str, params: tuple) -> None:
-        try:
-            self._conn.execute(sql, params)
-            self._maybe_commit()
-        except sqlite3.OperationalError as exc:
-            self.dropped_writes += 1
-            if self.dropped_writes == 1 or self.dropped_writes % 100 == 0:
-                print(f"[memory] write dropped ({exc}); {self.dropped_writes} so far")
+        with self._qlock:
+            self._pending.append((sql, params))
+            over = len(self._pending) - self._max_pending
+            if over > 0:
+                del self._pending[:over]
+                self.dropped_writes += over
+                print(f"[memory] database unavailable, {self.dropped_writes} row(s) dropped so far")
+        if self._thread is None:
+            self.flush()
 
-    def _maybe_commit(self) -> None:
-        now = time.monotonic()
-        if now - self._last_commit >= self._commit_every_s:
-            self._conn.commit()
-            self._last_commit = now
+    def _writer(self) -> None:
+        while not self._stop.wait(self._commit_every_s):
+            self.flush()
+
+    def flush(self) -> bool:
+        """Write everything queued, in one transaction. False if the file
+        was locked (the rows stay queued for the next try)."""
+        with self._dblock:
+            with self._qlock:
+                batch, self._pending = self._pending, []
+            if not batch or self._conn is None:
+                return True
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                for sql, params in batch:
+                    self._conn.execute(sql, params)
+                self._conn.execute("COMMIT")
+                return True
+            except sqlite3.OperationalError as exc:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.OperationalError:
+                    pass
+                with self._qlock:
+                    self._pending[:0] = batch          # keep order: older rows first
+                self.failed_flushes += 1
+                if self.failed_flushes == 1 or self.failed_flushes % 50 == 0:
+                    print(f"[memory] write delayed ({exc}); will retry ({self.failed_flushes} so far)")
+                return False
 
     # -- reads -----------------------------------------------------------
     def query(self, sql: str, params: tuple = ()) -> list[dict]:
-        cur = self._conn.execute(sql, params)
-        cols = [c[0] for c in cur.description]
-        return [dict(zip(cols, row)) for row in cur.fetchall()]
+        self.flush()
+        with self._dblock:
+            cur = self._conn.execute(sql, params)
+            cols = [c[0] for c in cur.description]
+            return [dict(zip(cols, row)) for row in cur.fetchall()]
 
     def close(self) -> None:
         if self._conn is None:
             return
-        self._conn.execute("UPDATE sessions SET ended_wall = ? WHERE id = ?",
-                           (_iso(datetime.now()), self.session_id))
-        self._conn.commit()
-        self._conn.close()
-        self._conn = None
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=60)
+        self._write("UPDATE sessions SET ended_wall = ? WHERE id = ?",
+                    (_iso(datetime.now()), self.session_id))
+        for _ in range(3):
+            if self.flush():
+                break
+        with self._qlock:
+            lost = len(self._pending)
+        if lost:
+            print(f"[memory] {lost} row(s) could not be written before closing")
+        with self._dblock:
+            self._conn.close()
+            self._conn = None

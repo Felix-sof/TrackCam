@@ -245,11 +245,33 @@ def _build_scene_monitor(args, camera_id: str, source):
     return monitor, store
 
 
+# How often the dashboard's live picture is refreshed (a 960px JPEG: ~3 ms).
+LIVE_FRAME_S = 0.2
+
+
+_live_failures = 0
+
+
+def _replace(tmp: Path, dst: Path) -> None:
+    """os.replace, retried briefly: on Windows it fails while the dashboard
+    has `dst` open for reading (a few ms, several times a second)."""
+    import os
+    for attempt in range(4):
+        try:
+            os.replace(tmp, dst)
+            return
+        except PermissionError:
+            if attempt == 3:
+                raise
+            time.sleep(0.01)
+
+
 def _write_live(cam_dir: Path, annotated, status: dict) -> None:
     """Latest annotated frame + status for the dashboard; replaced atomically
-    so a reader never sees half a file. Failures never stop the camera."""
+    so a reader never sees half a file. Failures never stop the camera: a
+    frame that can't be written is simply skipped (the next one is 0.2 s away)."""
     import json
-    import os
+    global _live_failures
     try:
         cam_dir.mkdir(parents=True, exist_ok=True)
         img = annotated
@@ -260,12 +282,14 @@ def _write_live(cam_dir: Path, annotated, status: dict) -> None:
         if ok:
             tmp = cam_dir / "live.jpg.tmp"
             tmp.write_bytes(buf.tobytes())
-            os.replace(tmp, cam_dir / "live.jpg")
+            _replace(tmp, cam_dir / "live.jpg")
         tmp = cam_dir / "live.json.tmp"
         tmp.write_text(json.dumps(status), encoding="utf-8")
-        os.replace(tmp, cam_dir / "live.json")
+        _replace(tmp, cam_dir / "live.json")
     except Exception as exc:
-        print(f"[scene] live frame not written: {exc}")
+        _live_failures += 1
+        if _live_failures == 1 or _live_failures % 500 == 0:
+            print(f"[scene] live frame skipped ({_live_failures} so far): {exc}")
 
 
 def _mark_live_stopped(cam_dir: Path) -> None:
@@ -485,7 +509,8 @@ def main():
     frame_idx = 0
     seen_reconnects = 0
     last_live_write = 0.0
-    processing_fps = None
+    processing_fps = None          # how fast the detection pipeline alone runs
+    done_times = []                # when frames finished: the real end-to-end rate
     started = time.monotonic()
 
     try:
@@ -563,6 +588,10 @@ def main():
                 if dt > 0:
                     inst = 1.0 / dt
                     processing_fps = inst if processing_fps is None else 0.9 * processing_fps + 0.1 * inst
+                now_done = time.monotonic()
+                done_times.append(now_done)
+                while done_times and done_times[0] < now_done - 5.0:
+                    done_times.pop(0)
                 last_annotated = annotated
                 if exporter is not None and not paused:
                     exporter.add_frame(frame_idx, timestamp if timestamp is not None
@@ -629,14 +658,18 @@ def main():
                 "distance": ENABLE_DISTANCE_ESTIMATION,
             })
 
-            if monitor is not None and time.monotonic() - last_live_write >= 2.0:
+            if monitor is not None and time.monotonic() - last_live_write >= LIVE_FRAME_S:
                 # For the dashboard (app/dashboard.py): what the camera sees now.
                 last_live_write = time.monotonic()
                 _write_live(Path(args.scene) / monitor.camera_id, annotated, {
                     "camera_id": monitor.camera_id,
                     "updated": datetime.now(camera_tz).isoformat(timespec="seconds"),
                     "people": pipeline.last_detection_count,
-                    "fps": round(processing_fps, 1) if processing_fps else None,
+                    # Frames actually analysed per second (stream, scene model,
+                    # memory and all), not just the detector's speed.
+                    "fps": round((len(done_times) - 1) / max(done_times[-1] - done_times[0], 1e-6), 1)
+                    if len(done_times) >= 2 else None,
+                    "detector_fps": round(processing_fps, 1) if processing_fps else None,
                     "state": "watching" if monitor.ready else "learning",
                     "learning_progress": round(monitor.learning_progress, 3),
                     "view_id": monitor.view_id,
